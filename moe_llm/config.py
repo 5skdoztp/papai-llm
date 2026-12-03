@@ -176,6 +176,13 @@ class TrainConfig:
     output_dir: str = "runs/qwen38-moe-2b"
     block_size_cache_mb: int = 4096
 
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def save_json(self, path: str) -> None:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.to_dict(), f, ensure_ascii=False, indent=2)
+
 
 def load_config(path: str) -> tuple[ModelConfig, TrainConfig]:
     with open(path, encoding="utf-8") as f:
