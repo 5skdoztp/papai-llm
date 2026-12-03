@@ -132,8 +132,10 @@ class ModelConfig:
 @dataclass
 class TrainConfig:
     # данные
-    train_manifest: str = "data/ru/train_manifest.json"
-    eval_manifest: str = "data/ru/eval_manifest.json"
+    # данные: готовые uint16-бинарники из tools/build_corpus.py
+    # (имя "manifest" историческое — это не JSON, а путь к .bin)
+    train_manifest: str = "data/ru/train.bin"
+    eval_manifest: str = "data/ru/train_eval.bin"
 
     # размеры батча (в токенах): seq_len * accum = токенов на шаг оптимизатора
     # 16k токенов/шаг — компромисс между качеством и памятью на 16 ГБ
