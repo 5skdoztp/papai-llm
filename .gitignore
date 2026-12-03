@@ -1,0 +1,27 @@
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# окружение
+.venv/
+
+# токенизированные корпусы (воспроизводятся tools/build_corpus.py)
+data/*.bin
+data/*.meta.json
+data/**/*.bin
+data/**/*.meta.json
+*.safetensors
+*.pt
+*.gguf
+
+# чекпоинты и артефакты обучения
+runs/
+
+# логи
+*.log
+
+# локальные настройки
+.env
+config.local.json
