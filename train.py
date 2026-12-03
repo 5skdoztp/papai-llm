@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Точка входа предобучения.
+
+    python3 train.py                          # полный прогон (нужен GPU)
+    python3 train.py --steps 5                # быстрый smoke-прогон
+    python3 train.py --resume                 # продолжить с последнего чекпоинта
+"""
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import torch  # noqa: E402
+
+from moe_llm.config import ModelConfig, TrainConfig  # noqa: E402
+from moe_llm.model import estimate_counts  # noqa: E402
+from moe_llm.trainer import Trainer, latest_ckpt, load_ckpt  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default=None, help="json с секциями model/train")
+    ap.add_argument("--steps", type=int, default=None, help="переопределить max_steps")
+    ap.add_argument("--seq-len", type=int, default=None)
+    ap.add_argument("--accum", type=int, default=None)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--no-ema", action="store_true")
+    ap.add_argument("--train-manifest", default=None)
+    ap.add_argument("--eval-manifest", default=None)
+    args = ap.parse_args()
+
+    mc, tc = ModelConfig(), TrainConfig()
+    if args.config:
+        import json
+
+        raw = json.loads(Path(args.config).read_text())
+        mc = ModelConfig(**{**mc.to_dict(), **raw.get("model", {})})
+        tc = TrainConfig(**{**tc.to_dict(), **raw.get("train", {})})
+    if args.steps:
+        tc.max_steps = args.steps
+    if args.seq_len:
+        tc.seq_len = args.seq_len
+    if args.accum:
+        tc.gradient_accumulation_steps = args.accum
+    if args.no_ema:
+        tc.use_ema = False
+    if args.train_manifest:
+        tc.train_manifest = args.train_manifest
+    if args.eval_manifest:
+        tc.eval_manifest = args.eval_manifest
+    mc.validate()
+
+    c = estimate_counts(mc)
+    print(
+        f"конфиг: {c['total']/1e9:.3f}B полных / {c['active']/1e9:.3f}B активных, "
+        f"seq {tc.seq_len}, accum {tc.gradient_accumulation_steps}, "
+        f"global batch {tc.seq_len*tc.gradient_accumulation_steps} токенов/шаг"
+    )
+
+    tr = Trainer(mc, tc, device=args.device)
+    if args.resume:
+        ck = latest_ckpt(tc.output_dir)
+        if ck:
+            step = load_ckpt(ck, tr.model, tr.opt, tr.ema, tr.rng)
+            tr.step = step
+            print(f"resumed from {ck} (step {step})")
+        else:
+            print("чекпоинтов не найдено — начинаем с нуля")
+
+    try:
+        tr.fit()
+    except KeyboardInterrupt:
+        from moe_llm.trainer import save_ckpt
+
+        if tr.step > 0:
+            p = save_ckpt(tr.model, tr.opt, tr.ema, tc, tr.step, tr.rng, tr.losses_hist)
+            print(f"\nпрервано, чекпоинт -> {p}")
+
+
+if __name__ == "__main__":
+    main()

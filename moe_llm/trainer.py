@@ -1,0 +1,234 @@
+"""Цикл предобучения: bf16 + int8-AdamW без fp32 master, grad-accum, cosine, EMA, чекпоинты."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import random
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+from .config import ModelConfig, TrainConfig
+from .data import MmapDataset
+from .model import QwenMoE
+from .optimizer import EMA, Int8AdamW
+
+
+# ---------- расписание ----------
+def cosine_lr(step: int, total: int, warmup: int, lr: float, min_lr: float) -> float:
+    if step < warmup:
+        return lr * (step + 1) / warmup
+    t = (step - warmup) / max(1, total - warmup)
+    t = min(1.0, t)
+    return min_lr + 0.5 * (lr - min_lr) * (1 + math.cos(math.pi * t))
+
+
+# ---------- чекпоинты ----------
+def save_ckpt(model: QwenMoE, opt: Int8AdamW, ema: EMA | None, tc: TrainConfig,
+              step: int, rng: random.Random, losses_hist: list[float]) -> Path:
+    d = Path(tc.output_dir) / f"step-{step}"
+    d.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "step": step,
+            "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+            "optimizer": opt.state_dict(),
+            "ema": ema.state_dict() if ema else None,
+            "rng_python": rng.getstate(),
+            "losses": losses_hist[-2000:],
+        },
+        d / "model.pt",
+    )
+    (d / "config.json").write_text(
+        json.dumps({"model": asdict(model.cfg), "train": asdict(tc)},
+                   ensure_ascii=False, indent=2)
+    )
+    # ротация
+    ckpts = sorted(p for p in Path(tc.output_dir).iterdir()
+                   if p.is_dir() and p.name.startswith("step-"))
+    for old in ckpts[:-tc.keep_last]:
+        shutil_rmtree(old)
+    return d
+
+
+def shutil_rmtree(path: Path) -> None:
+    import shutil
+
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def load_ckpt(path: str, model: QwenMoE, opt: Int8AdamW | None, ema: EMA | None,
+              rng: random.Random) -> int:
+    state = torch.load(path, map_location="cpu", weights_only=False)
+    model.load_state_dict(state["model"], strict=False)
+    if opt is not None and state.get("optimizer"):
+        try:
+            opt.load_state_dict(state["optimizer"])
+        except Exception as e:  # noqa: BLE001
+            print(f"предупреждение: состояния оптимизатора не восстановлены: {e}")
+    if ema is not None and state.get("ema"):
+        ema.load_state_dict(state["ema"])
+    try:
+        rng.setstate(state["rng_python"])
+    except Exception:  # noqa: BLE001
+        pass
+    return int(state["step"])
+
+
+def latest_ckpt(output_dir: str) -> str | None:
+    d = Path(output_dir)
+    if not d.exists():
+        return None
+    ckpts = sorted((p for p in d.iterdir()
+                    if p.is_dir() and p.name.startswith("step-")),
+                   key=lambda p: int(p.name.split("-")[1]))
+    if not ckpts:
+        return None
+    f = ckpts[-1] / "model.pt"
+    return str(f) if f.exists() else None
+
+
+# ---------- обучение ----------
+class Trainer:
+    def __init__(self, mc: ModelConfig, tc: TrainConfig, device: str = "cuda"):
+        self.mc, self.tc = mc, tc
+        self.device = torch.device(device)
+        torch.manual_seed(tc.seed)
+        self.dtype = torch.bfloat16 if tc.dtype == "bfloat16" else torch.float16
+
+        self.model = QwenMoE(mc).to(self.device, self.dtype)
+        if tc.gradient_checkpointing:
+            self._enable_checkpointing()
+
+        groups = self.model.trainable_groups(tc.weight_decay)
+        self.opt = Int8AdamW(groups, lr=tc.lr, betas=tc.betas, eps=tc.eps,
+                             weight_decay=tc.weight_decay)
+        self.ema = (
+            EMA(self.model, tc.ema_decay, offload=tc.ema_offload)
+            if tc.use_ema else None
+        )
+
+        self.train_ds = MmapDataset(tc.train_manifest, tc.seq_len)
+        self.rng = random.Random(tc.seed)
+        self.eval_ds = (
+            MmapDataset(tc.eval_manifest, tc.seq_len)
+            if tc.eval_manifest and Path(tc.eval_manifest).exists() else None
+        )
+        self.step = 0
+        self.losses_hist: list[float] = []
+
+    def _enable_checkpointing(self):
+        from torch.utils.checkpoint import checkpoint
+
+        for layer in self.model.layers:
+            layer.forward = _wrap_ckpt(layer.forward, checkpoint)
+        for head in self.model.mtp:
+            head.layer.forward = _wrap_ckpt(head.layer.forward, checkpoint)
+
+    # ---- шаг ----
+    def _batch(self) -> tuple[torch.Tensor, torch.Tensor]:
+        x, y = self.train_ds.random_block(self.rng)
+        return (
+            torch.from_numpy(x).unsqueeze(0).to(self.device, non_blocking=True),
+            torch.from_numpy(y).unsqueeze(0).to(self.device, non_blocking=True),
+        )
+
+    def train_step(self) -> dict:
+        tc = self.tc
+        self.model.train()
+        self.opt.zero_grad(set_to_none=True)
+        total_loss = 0.0
+        loads = None
+        for _ in range(tc.gradient_accumulation_steps):
+            x, y = self._batch()
+            with torch.autocast(self.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
+                out = self.model(x, labels=y)
+            loss = out["loss"]
+            for name, l in out.get("mtp_losses", {}).items():
+                loss = loss + self.mc.mtp_loss_weight * l
+            loss = loss / tc.gradient_accumulation_steps
+            loss.backward()
+            total_loss += loss.item()
+            # усредняем загрузку экспертов по шагам накопления (по каждому слою)
+            step_loads = torch.stack(out["aux"]["loads"]).detach()  # (L, E)
+            loads = step_loads if loads is None else loads + step_loads
+        loads = loads / tc.gradient_accumulation_steps
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), tc.grad_clip)
+        self.opt.step()
+        if self.ema is not None and self.step % tc.ema_update_every == 0:
+            self.ema.update(self.model)
+        return {"loss": total_loss, "loads": [loads[i] for i in range(loads.shape[0])]}
+
+    # ---- eval ----
+    @torch.no_grad()
+    def evaluate(self) -> float:
+        if self.eval_ds is None:
+            return float("nan")
+        self.model.eval()
+        losses = []
+        ev_rng = random.Random(42)
+        for _ in range(self.tc.eval_batches):
+            x, y = self.eval_ds.random_block(ev_rng)
+            x = torch.from_numpy(x).unsqueeze(0).to(self.device)
+            y = torch.from_numpy(y).unsqueeze(0).to(self.device)
+            with torch.autocast(self.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
+                out = self.model(x, labels=y, use_mtp=False)
+            losses.append(out["loss"].item())
+        return sum(losses) / len(losses)
+
+    def balance_update(self, loads: list[torch.Tensor]) -> None:
+        if self.step % self.mc.balance_update_interval == 0:
+            self.model.update_moe_balance(loads)
+
+    # ---- главный цикл ----
+    def fit(self) -> None:
+        tc = self.tc
+        t0 = time.time()
+        tok_per_step = tc.seq_len * tc.gradient_accumulation_steps
+        for self.step in range(self.step + 1, tc.max_steps + 1):
+            for group in self.opt.param_groups:
+                group["lr"] = cosine_lr(
+                    self.step - 1, tc.max_steps, tc.warmup_steps, tc.lr, tc.min_lr
+                )
+            stats = self.train_step()
+            self.losses_hist.append(stats["loss"])
+            self.balance_update(stats["loads"])
+
+            if self.step % tc.log_interval == 0:
+                dt = time.time() - t0
+                tps = self.step * tok_per_step / dt if dt > 0 else 0
+                ent = sum(_load_entropy(l) for l in stats["loads"]) / len(stats["loads"])
+                lr = self.opt.param_groups[0]["lr"]
+                print(
+                    f"step {self.step:>7}/{tc.max_steps}  loss {stats['loss']:.4f}  "
+                    f"lr {lr:.2e}  tok/s {tps/1000:.1f}k  load_ent {ent:.3f}",
+                    flush=True,
+                )
+            if self.eval_ds is not None and self.step % tc.eval_interval == 0:
+                print(f"  eval loss {self.evaluate():.4f}", flush=True)
+            if self.step % tc.save_interval == 0:
+                p = save_ckpt(self.model, self.opt, self.ema, self.tc,
+                              self.step, self.rng, self.losses_hist)
+                print(f"  чекпоинт -> {p}", flush=True)
+
+    def close(self):
+        del self.train_ds
+        if self.eval_ds:
+            del self.eval_ds
+
+
+def _wrap_ckpt(fn, checkpoint):
+    def wrapped(*args, **kwargs):
+        return checkpoint(fn, *args, use_reentrant=False, **kwargs)
+
+    return wrapped
+
+
+def _load_entropy(load: torch.Tensor) -> float:
+    p = load / load.sum().clamp_min(1e-9)
+    return float(-(p * (p + 1e-12).log()).sum() / math.log(load.numel()))

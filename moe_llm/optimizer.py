@@ -1,0 +1,177 @@
+"""AdamW с int8-состояниями и bf16-весами без fp32 master-копии.
+
+Состояния хранятся поблоково (block=2048) в int8 + fp32 absmax-масштаб на блок:
+
+  * m — симметричное absmax-квантование (как 8-bit Adam у Dettmers и др.);
+  * v — квантование в ЛОГАРИФМИЧЕСКОЙ шкале: v = exp(l), l ∈ [-~40, 0].
+    Разброс v внутри слоя достигает 10 порядков, и обычное absmax-квантование
+    зануляет до трети значений, из-за чего шаг Adam систематически завышается и
+    обучение расходится. В log-шкале v>0 всегда, ошибка ~8% относительных.
+
+Память: 1 байт/элемент на состояние + масштабы; всего ~2 байта/параметр
+против 8 у AdamW. Обновление считается во fp32 чанками и сразу кванзуется
+обратно; веса остаются в тренировочном dtype (bf16) — fp32 master не нужен:
+разрешающая способность bf16 (≈0.4% от величины веса) много меньше lr-шага.
+"""
+
+from __future__ import annotations
+
+import torch
+from torch import Tensor
+from torch.optim.optimizer import Optimizer
+
+BLOCK = 2048          # размер блока квантования (как в bitsandbytes)
+CHUNK = 1 << 22       # элементов во временном fp32-буфере за проход (~16 MiB)
+QMAX = 127.0
+V_TINY = 1e-30        # пол v перед log()
+
+
+def _quantize_absmax(x: Tensor) -> tuple[Tensor, Tensor]:
+    """x: (nb, BLOCK) fp32 -> int8 + absmax-масштаб (nb,)."""
+    scale = x.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12)
+    q = (x * (QMAX / scale)).round_().clamp_(-QMAX, QMAX).to(torch.int8)
+    return q, scale.squeeze(-1)
+
+
+class Int8AdamW(Optimizer):
+    """AdamW; opt-in режим exact=True хранит состояния во fp32 (для сверки)."""
+
+    def __init__(self, params, lr: float, betas=(0.9, 0.95), eps: float = 1e-8,
+                 weight_decay: float = 0.1, exact: bool = False):
+        if lr <= 0:
+            raise ValueError("lr должен быть > 0")
+        defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
+        super().__init__(params, defaults)
+        self.exact = exact
+        self._steps: dict[int, int] = {}
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = closure() if closure is not None else None
+        for group in self.param_groups:
+            beta1, beta2 = group["betas"]
+            lr, eps, wd = group["lr"], group["eps"], group["weight_decay"]
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                st = self.state[p]
+                if not st:
+                    n = p.numel()
+                    nb = (n + BLOCK - 1) // BLOCK
+                    st.update(numel=n, n_blocks=nb)
+                    if self.exact:
+                        st["m_f"] = torch.zeros(n, dtype=torch.float32, device=p.device)
+                        st["v_f"] = torch.zeros(n, dtype=torch.float32, device=p.device)
+                    else:
+                        st["m_q"] = torch.zeros(nb * BLOCK, dtype=torch.int8, device=p.device)
+                        st["m_s"] = torch.zeros(nb, dtype=torch.float32, device=p.device)
+                        # log-шкала v: начальное l соответствует v=0 -> берём 0,
+                        # первое обновление перезапишет его корректно
+                        st["l_q"] = torch.zeros(nb * BLOCK, dtype=torch.int8, device=p.device)
+                        st["l_s"] = torch.zeros(nb, dtype=torch.float32, device=p.device)
+                self._steps[id(p)] = self._steps.get(id(p), 0) + 1
+                t = self._steps[id(p)]
+                bc1 = 1 - beta1**t
+                bc2 = 1 - beta2**t
+                if self.exact:
+                    self._adam_exact(p, st, beta1, beta2, lr, eps, wd, bc1, bc2)
+                else:
+                    self._adam_int8(p, st, beta1, beta2, lr, eps, wd, bc1, bc2, t)
+        return loss
+
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _adam_exact(p, st, b1, b2, lr, eps, wd, bc1, bc2) -> None:
+        """Сверочный режим: fp32-состояния (ссылочная реализация)."""
+        g = p.grad.detach().reshape(-1).float()
+        if wd:
+            g = g + wd * p.detach().reshape(-1).float()
+        st["m_f"].mul_(b1).add_(g, alpha=1 - b1)
+        st["v_f"].mul_(b2).addcmul_(g, g, value=1 - b2)
+        step = lr * (st["m_f"] / bc1) / ((st["v_f"] / bc2).sqrt() + eps)
+        p.add_((-step).view_as(p).to(p.dtype))
+
+    @staticmethod
+    def _adam_int8(p, st, b1, b2, lr, eps, wd, bc1, bc2, t) -> None:
+        n, nb = st["numel"], st["n_blocks"]
+        grad = p.grad.detach().reshape(-1).float()
+        if wd:
+            grad = grad + wd * p.detach().reshape(-1).float()
+        # выравниваем число строк под BLOCK
+        pad = nb * BLOCK - n
+        if pad:
+            grad = torch.cat((grad, grad.new_zeros(pad)))
+        grad = grad.view(nb, BLOCK)
+
+        out = p.detach().reshape(-1).clone().float()
+        if pad:
+            out = torch.cat((out, out.new_zeros(pad)))
+
+        m_q, m_s, l_q, l_s = st["m_q"], st["m_s"], st["l_q"], st["l_s"]
+        rows = max(1, CHUNK // BLOCK)
+        for s0 in range(0, nb, rows):
+            s, e = s0, min(s0 + rows, nb)
+            sl = slice(s * BLOCK, e * BLOCK)
+            g = grad[s:e]
+
+            m = m_q[sl].float().view(e - s, BLOCK) * (m_s[s:e, None] / QMAX)
+            m.mul_(b1).add_(g, alpha=1 - b1)
+            if t == 1:
+                # v начинается с 0; лог-кодирование не хранит нули,
+                # поэтому первый шаг инициализируем v прямо из градиента
+                v = (1 - b2) * g * g
+            else:
+                l = l_q[sl].float().view(e - s, BLOCK) * (l_s[s:e, None] / QMAX)
+                v = torch.exp(l.clamp_min(-60.0))
+                v.mul_(b2).addcmul_(g, g, value=1 - b2)
+
+            m_hat = m / bc1
+            v_hat = v / bc2
+            step = lr * m_hat / (v_hat.sqrt() + eps)
+            out[sl].view(e - s, BLOCK).sub_(step)
+
+            mq_new, ms_new = _quantize_absmax(m)
+            l_new = v.clamp_min(V_TINY).log()
+            lq_new, ls_new = _quantize_absmax(l_new)
+            m_q[sl] = mq_new.reshape(-1)
+            m_s[s:e] = ms_new
+            l_q[sl] = lq_new.reshape(-1)
+            l_s[s:e] = ls_new
+
+        if pad:
+            out = out[:n]
+        p.copy_(out.view_as(p).to(p.dtype))
+
+
+class EMA:
+    """Экспоненциальное сглаживание весов. Держится в CPU RAM, dtype bf16."""
+
+    def __init__(self, model: torch.nn.Module, decay: float, dtype=torch.bfloat16,
+                 offload: bool = True):
+        self.decay = decay
+        self.dtype = dtype
+        self.offload = offload
+        self.shadow: dict[str, Tensor] = {}
+        for name, p in model.named_parameters():
+            if p.requires_grad:
+                t = p.detach().to(dtype)
+                self.shadow[name] = t.cpu() if offload else t.clone()
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module) -> None:
+        d = self.decay
+        for name, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            s = self.shadow[name]
+            if self.offload:
+                s.mul_(d).add_(p.detach().to(self.dtype).cpu(), alpha=1 - d)
+            else:
+                s.mul_(d).add_(p.detach().to(self.dtype), alpha=1 - d)
+
+    def state_dict(self) -> dict:
+        return {k: v.cpu() for k, v in self.shadow.items()}
+
+    def load_state_dict(self, state: dict) -> None:
+        for k in self.shadow:
+            self.shadow[k].copy_(state[k].to(self.shadow[k].device, self.dtype))

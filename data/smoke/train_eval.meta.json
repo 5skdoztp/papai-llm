@@ -1,0 +1,10 @@
+{
+  "tokens": 2997616,
+  "written": {
+    "fw2_ru": 1649917,
+    "habr": 749950,
+    "wiki_ru": 597749
+  },
+  "target": 3000000,
+  "vocab_size": 8192
+}

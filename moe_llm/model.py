@@ -1,0 +1,479 @@
+"""Модель: гибридная Qwen3-Next-подобная архитектура с ultra-sparse MoE.
+
+Слои чередуются: Gated DeltaNet (линейное внимание) + раз в linear_layers_ratio —
+полноценное GQA-внимание с гейтом выхода. После внимания — MoE-блок.
+Сверху — MTP-слой (multi-token prediction), используется только на тренировке.
+
+Все размеры задаются ModelConfig; точное число параметров сверяется
+тестом tests/test_param_count.py (сборка на meta-устройстве).
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor, nn
+
+from .config import ModelConfig
+from .gated_delta import chunk_gated_delta
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x: Tensor) -> Tensor:
+        dtype = x.dtype
+        x = x.float()
+        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+        return (x * self.weight.float()).to(dtype)
+
+
+class Rotary(nn.Module):
+    def __init__(self, head_dim: int, theta: float, max_pos: int):
+        super().__init__()
+        inv = theta ** (-torch.arange(0, head_dim, 2).float() / head_dim)
+        self.register_buffer("inv_freq", inv, persistent=False)
+        self.max_pos = max_pos
+        self._cache: tuple[Tensor, Tensor] | None = None
+
+    def forward(self, positions: Tensor) -> tuple[Tensor, Tensor]:
+        if self._cache is None or self._cache[0].device != positions.device:
+            t = torch.arange(self.max_pos, device=positions.device).float()
+            f = t[:, None] * self.inv_freq.to(positions.device)[None]
+            emb = torch.cat((f, f), dim=-1)
+            self._cache = (emb.cos(), emb.sin())
+        cos, sin = self._cache
+        return cos[positions], sin[positions]
+
+
+def rotate_half(x: Tensor) -> Tensor:
+    x1, x2 = x.chunk(2, dim=-1)
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def apply_rope(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
+    # x: (B,H,T,D), cos/sin: (B,T,D)
+    cos = cos.unsqueeze(1)
+    sin = sin.unsqueeze(1)
+    return x * cos + rotate_half(x) * sin
+
+
+class GatedAttention(nn.Module):
+    """GQA с QK-нормированием и гейтом выхода (как в Qwen3-Next)."""
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.nh = cfg.num_attention_heads
+        self.nkv = cfg.num_key_value_heads
+        self.hd = cfg.head_dim
+        self.q_dim = cfg.q_dim
+        self.kv_dim = cfg.kv_dim
+        gate = 2 if cfg.use_attention_output_gate else 1
+        self.q_proj = nn.Linear(cfg.hidden_size, gate * self.q_dim, bias=False)
+        self.k_proj = nn.Linear(cfg.hidden_size, self.kv_dim, bias=False)
+        self.v_proj = nn.Linear(cfg.hidden_size, self.kv_dim, bias=False)
+        self.o_proj = nn.Linear(self.q_dim, cfg.hidden_size, bias=False)
+        self.q_norm = RMSNorm(self.hd, cfg.rms_norm_eps)
+        self.k_norm = RMSNorm(self.hd, cfg.rms_norm_eps)
+        self.rope = Rotary(self.hd, cfg.rope_theta, cfg.max_position_embeddings)
+        self.repeats = self.nh // self.nkv
+
+    def forward(self, x: Tensor, positions: Tensor, mask: Tensor | None = None) -> Tensor:
+        B, T, _ = x.shape
+        gate = 2 if self.cfg.use_attention_output_gate else 1
+        qkv = self.q_proj(x)
+        q = qkv[..., : self.q_dim].view(B, T, self.nh, self.hd).transpose(1, 2)
+        gate_g = None
+        if gate == 2:
+            gate_g = qkv[..., self.q_dim :].view(B, T, self.nh, self.hd).transpose(1, 2)
+        k = self.k_proj(x).view(B, T, self.nkv, self.hd).transpose(1, 2)
+        v = self.v_proj(x).view(B, T, self.nkv, self.hd).transpose(1, 2)
+
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+        cos, sin = self.rope(positions)
+        q = apply_rope(q, cos, sin)
+        k = apply_rope(k, cos, sin)
+
+        if self.repeats > 1:
+            k = k.repeat_interleave(self.repeats, dim=1)
+            v = v.repeat_interleave(self.repeats, dim=1)
+
+        o = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=mask, is_causal=mask is None, scale=self.cfg.attention_scaling
+        )
+        o = o.transpose(1, 2).reshape(B, T, self.q_dim)
+        if gate_g is not None:
+            o = o * torch.sigmoid(gate_g.transpose(1, 2).reshape(B, T, self.q_dim))
+        return self.o_proj(o)
+
+
+class GatedDeltaNet(nn.Module):
+    """Линейное внимание: Gated DeltaNet (delta-правило + экспоненциальный decay)."""
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.nh = cfg.num_attention_heads      # число q/k-голов
+        self.nv = cfg.num_linear_value_heads   # число v-голов
+        self.hd = cfg.head_dim
+        self.vd = cfg.linear_value_head_dim
+        self.q_dim, self.v_dim = cfg.q_dim, cfg.v_dim
+        q, v = self.q_dim, self.v_dim
+        self.in_proj = nn.Linear(cfg.hidden_size, 2 * q + 2 * v, bias=False)
+        self.dt_proj = nn.Linear(cfg.hidden_size, self.nv, bias=True)
+        self.b_proj = nn.Linear(cfg.hidden_size, self.nv, bias=True)
+        self.conv = nn.Conv1d(
+            2 * q + v, 2 * q + v,
+            kernel_size=cfg.linear_conv_kernel,
+            groups=2 * q + v, bias=False,
+        )
+        self.A_log = nn.Parameter(torch.zeros(self.nv))
+        self.g_norm = RMSNorm(self.vd, cfg.rms_norm_eps)  # общая норма по v-головам
+        self.o_proj = nn.Linear(v, cfg.hidden_size, bias=False)
+
+    def forward(self, x: Tensor, mask: Tensor | None = None) -> Tensor:
+        B, T, _ = x.shape
+        proj = self.in_proj(x)
+        q, k, v, z = (
+            proj[..., : self.q_dim],
+            proj[..., self.q_dim : 2 * self.q_dim],
+            proj[..., 2 * self.q_dim : 2 * self.q_dim + self.v_dim],
+            proj[..., 2 * self.q_dim + self.v_dim :],
+        )
+        # depthwise causal conv1d по q,k,v
+        seq = torch.cat((q, k, v), dim=-1).transpose(1, 2)  # (B, C, T)
+        seq = F.pad(seq, (self.cfg.linear_conv_kernel - 1, 0))
+        seq = F.silu(self.conv(seq)).transpose(1, 2)
+        q, k, v = seq.split((self.q_dim, self.q_dim, self.v_dim), dim=-1)
+
+        q = q.view(B, T, self.nh, self.hd).transpose(1, 2)
+        k = k.view(B, T, self.nh, self.hd).transpose(1, 2)
+        v = v.view(B, T, self.nv, self.vd).transpose(1, 2)
+        q = F.normalize(q, p=2, dim=-1)
+        k = F.normalize(k, p=2, dim=-1)
+
+        dt = F.softplus(self.dt_proj(x))                          # (B,T,nv)
+        a = -self.A_log.float().exp()                             # (nv,)
+        alpha_log = (dt.float() * a[None, None]).transpose(1, 2)  # (B,nv,T)
+        beta = torch.sigmoid(self.b_proj(x).float()).transpose(1, 2)  # (B,nv,T)
+
+        o = chunk_gated_delta(q, k, v, alpha_log, beta)  # (B,nv,T,vd)
+        o = o.transpose(1, 2).reshape(B, T, self.nv, self.vd)
+        o = self.g_norm(o) * torch.sigmoid(z.reshape(B, T, self.nv, self.vd))
+        return self.o_proj(o.reshape(B, T, self.v_dim))
+
+
+class Expert(nn.Module):
+    def __init__(self, hidden: int, ffn: int):
+        super().__init__()
+        self.gate = nn.Linear(hidden, ffn, bias=False)
+        self.up = nn.Linear(hidden, ffn, bias=False)
+        self.down = nn.Linear(ffn, hidden, bias=False)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.down(F.silu(self.gate(x)) * self.up(x))
+
+
+class Experts(nn.Module):
+    """Все маршрутизируемые эксперты как один набор 3D-тензоров.
+
+    Именно так их удобно считать группированным bmm: никаких stack-копий весов
+    (иначе на каждом слое аллоцировалась бы полная копия экспертной сетки).
+    """
+
+    def __init__(self, n: int, hidden: int, ffn: int):
+        super().__init__()
+        d = 1.0 / math.sqrt(hidden)
+        self.gate = nn.Parameter(torch.empty(n, ffn, hidden))
+        self.up = nn.Parameter(torch.empty(n, ffn, hidden))
+        self.down = nn.Parameter(torch.empty(n, hidden, ffn))
+        for p in (self.gate, self.up, self.down):
+            nn.init.normal_(p, std=d)
+
+    def forward(self, x: Tensor) -> Tensor:  # x: (E, C, H) -> (E, C, H)
+        h = F.silu(x @ self.gate.transpose(1, 2)) * (x @ self.up.transpose(1, 2))
+        return h @ self.down.transpose(1, 2)
+
+
+class MoEBlock(nn.Module):
+    """Sigmoid-роутер с loss-free балансировкой (bias-коррекция) + общий эксперт.
+
+    Топ-k экспертов считаются группированным bmm с паддингом до max-заполненности:
+    быстрее, чем цикл по сотням экспертов, при умеренной переплате по памяти.
+    """
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.router = nn.Linear(cfg.hidden_size, cfg.num_experts, bias=False)
+        self.register_buffer("router_bias", torch.zeros(cfg.num_experts), persistent=True)
+        self.experts = Experts(
+            cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size
+        )
+        self.shared = nn.ModuleList(
+            Expert(cfg.hidden_size, cfg.shared_intermediate_size)
+            for _ in range(cfg.num_shared_experts)
+        )
+
+    @torch.no_grad()
+    def update_balance(self, load: Tensor) -> None:
+        """Контроллер разгрузки DeepSeek-V3: сдвиг bias к недозагруженным экспертам."""
+        r = self.cfg.balance_update_rate
+        mean = load.mean()
+        delta = torch.where(load > mean, -torch.ones_like(load), torch.ones_like(load))
+        self.router_bias += r * delta
+
+    def forward(self, x: Tensor) -> tuple[Tensor, dict]:
+        cfg = self.cfg
+        B, T, H = x.shape
+        n = B * T
+        x2d = x.reshape(n, H)
+
+        logits = self.router(x2d).float()
+        scores = torch.sigmoid(logits) + self.router_bias.float()
+        topk = scores.topk(cfg.router_top_k, dim=-1)  # (n,k)
+        ids = topk.indices
+        w = torch.softmax(logits.gather(-1, ids), dim=-1)
+        w = w / w.sum(-1, keepdim=True)
+
+        # загрузка экспертов для балансировки
+        load = torch.zeros(cfg.num_experts, device=x.device, dtype=torch.float32)
+        load.scatter_add_(0, ids.reshape(-1), w.new_ones(ids.numel()))
+        load = load / n
+
+        flat_ids = ids.reshape(-1)
+        order = torch.argsort(flat_ids, stable=True)
+        sorted_ids = flat_ids[order]
+        counts = torch.bincount(sorted_ids, minlength=cfg.num_experts)
+        maxc = int(counts.max().item())
+        if maxc == 0:
+            out = torch.zeros_like(x2d)
+            return out.view(B, T, H), {"load": load}
+
+        starts = counts.cumsum(0) - counts
+        pos = torch.arange(n * cfg.router_top_k, device=x.device) - starts.repeat_interleave(counts)
+        slot = sorted_ids * maxc + pos
+
+        src = order.div(cfg.router_top_k, rounding_mode="floor")
+        rep = x2d[src]
+        w_sorted = w.reshape(-1)[order]              # (n*k,) веса в порядке сортировки
+        padded = rep.new_zeros(cfg.num_experts * maxc, H)
+        padded[slot] = rep
+
+        out = self.experts(padded.view(cfg.num_experts, maxc, H)).view(
+            cfg.num_experts * maxc, H
+        )
+
+        out = (out[slot] * w_sorted.unsqueeze(-1)).to(x2d.dtype)
+        acc = torch.zeros_like(x2d)
+        acc.index_add_(0, src, out)
+
+        for e in self.shared:
+            acc = acc + e(x2d)
+        return acc.view(B, T, H), {"load": load}
+
+
+class DecoderLayer(nn.Module):
+    def __init__(self, cfg: ModelConfig, layer_id: int):
+        super().__init__()
+        self.layer_id = layer_id
+        self.is_linear = cfg.is_linear_layer(layer_id)
+        attn_cls = GatedDeltaNet if self.is_linear else GatedAttention
+        self.attn = attn_cls(cfg)
+        self.moe = MoEBlock(cfg)
+        self.input_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.post_attn_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+
+    def forward(self, x, positions, mask=None):
+        h = self.input_norm(x)
+        h = self.attn(h, positions, mask) if not self.is_linear else self.attn(h, mask)
+        x = x + h
+        h, aux = self.moe(self.post_attn_norm(x))
+        return x + h, aux
+
+
+class MTPHead(nn.Module):
+    """MTP-слой: предсказывает следующий токен по [h_t ; emb(x_{t+1})]."""
+
+    def __init__(self, cfg: ModelConfig, embed: nn.Embedding):
+        super().__init__()
+        self.cfg = cfg
+        self.embed = embed  # веса завязаны на основные эмбеддинги
+        self.fuse = nn.Linear(2 * cfg.hidden_size, cfg.hidden_size, bias=False)
+        self.e_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.h_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.layer = DecoderLayer(cfg, cfg.num_hidden_layers)
+        self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+
+    def forward(self, x, shifted_emb, positions, mask=None):
+        fused = self.fuse(
+            torch.cat((self.h_norm(x), self.e_norm(shifted_emb)), dim=-1)
+        )
+        out, aux = self.layer(fused, positions, mask)
+        return self.norm(out), aux
+
+
+class QwenMoE(nn.Module):
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+        self.layers = nn.ModuleList(
+            DecoderLayer(cfg, i) for i in range(cfg.num_hidden_layers)
+        )
+        self.mtp = nn.ModuleList(
+            MTPHead(cfg, self.embed_tokens) for _ in range(cfg.num_mtp_layers)
+        )
+        self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        self.lm_head = (
+            None if cfg.tie_word_embeddings
+            else nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
+        )
+        self.apply(self._init)
+        for p in self.parameters():
+            if p.dim() >= 2:
+                nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * cfg.num_hidden_layers))
+
+    def _init(self, m: nn.Module) -> None:
+        if isinstance(m, nn.Linear):
+            nn.init.normal_(m.weight, std=0.02)
+            if m.bias is not None:
+                nn.init.zeros_(m.bias)
+        elif isinstance(m, nn.Embedding):
+            nn.init.normal_(m.weight, std=0.02)
+
+    # ---------- выходы ----------
+    def lm_logits(self, hidden: Tensor) -> Tensor:
+        head = self.embed_tokens if self.cfg.tie_word_embeddings else self.lm_head
+        return hidden @ head.weight.t()
+
+    def forward(self, input_ids, positions=None, labels=None, use_mtp=True):
+        cfg = self.cfg
+        B, T = input_ids.shape
+        if positions is None:
+            positions = torch.arange(T, device=input_ids.device).expand(B, -1)
+        # блоков с padding не бывает (окна из сплошного корпуса) — маска не нужна
+        mask = None
+        x = self.embed_tokens(input_ids)
+        losses: dict[str, Tensor] = {}
+        loads: list[Tensor] = []
+        for layer in self.layers:
+            x, aux = layer(x, positions, mask)
+            loads.append(aux["load"])
+        hidden_main = self.norm(x)
+        loss = F.cross_entropy(self.lm_logits(hidden_main).view(-1, cfg.vocab_size),
+                               labels.reshape(-1), ignore_index=-100) if labels is not None else None
+        out = {"logits": None, "loss": loss, "aux": {"load": loads[-1], "loads": loads}}
+
+        if use_mtp and cfg.num_mtp_layers and labels is not None:
+            # MTP-слой i: вход [h_t ; emb(x_{t+1})], цель — x_{t+2+i}
+            shifted = torch.roll(input_ids, shifts=-1, dims=1)
+            for i, mtp in enumerate(self.mtp):
+                h, m_aux = mtp(x, self.embed_tokens(shifted), positions, mask)
+                loads.append(m_aux["load"])
+                shift2 = torch.roll(labels, shifts=-(i + 1), dims=1)
+                shift2[:, -(i + 1):] = -100
+                l = F.cross_entropy(self.lm_logits(h).view(-1, cfg.vocab_size),
+                                    shift2.reshape(-1), ignore_index=-100)
+                losses[f"mtp{i}"] = l
+        out["mtp_losses"] = losses
+        return out
+
+    # ---------- сервис ----------
+    @torch.no_grad()
+    def update_moe_balance(self, loads: list[Tensor]) -> None:
+        for layer, load in zip(self.layers, loads):
+            layer.moe.update_balance(load)
+
+    def trainable_groups(self, weight_decay: float):
+        """No-decay: norm/conv-весы, A_log, bias'ы; остальное — с decay."""
+        decay, nodecay = [], []
+        for name, p in self.named_parameters():
+            if not p.requires_grad:
+                continue
+            if p.dim() <= 1 or "A_log" in name or "bias" in name or "router" in name:
+                nodecay.append(p)
+            else:
+                decay.append(p)
+        return [
+            {"params": decay, "weight_decay": weight_decay},
+            {"params": nodecay, "weight_decay": 0.0},
+        ]
+
+
+# ------------------------------------------------------------------
+# Аналитический подсчёт параметров: сверяется с реальным nn.Module
+# (tests/test_param_count.py собирает модель на meta и сравнивает).
+# ------------------------------------------------------------------
+def estimate_counts(cfg: ModelConfig) -> dict:
+    H, q, kv, v = cfg.hidden_size, cfg.q_dim, cfg.kv_dim, cfg.v_dim
+
+    def attn(active=True):
+        gate = 2 if cfg.use_attention_output_gate else 1
+        # q/k-нормы — по head_dim
+        return H * gate * q + 2 * H * kv + q * H + 2 * cfg.head_dim
+
+    def delta():
+        proj = H * cfg.num_linear_value_heads + cfg.num_linear_value_heads
+        return (
+            H * (2 * q + 2 * v)              # in_proj q,k,v,z
+            + proj                           # dt_proj (+bias)
+            + proj                           # b_proj (+bias)
+            + cfg.linear_conv_kernel * (2 * q + v)
+            + cfg.num_linear_value_heads     # A_log
+            + cfg.linear_value_head_dim      # g_norm (по head_dim v-голов)
+            + v * H                          # o_proj
+        )
+
+    def expert(ffn):
+        return 3 * H * ffn
+
+    def moe(active: bool):
+        n_routed = cfg.num_experts_per_tok if active else cfg.num_experts
+        return (
+            H * cfg.num_experts
+            + n_routed * expert(cfg.moe_intermediate_size)
+            + cfg.num_shared_experts * expert(cfg.shared_intermediate_size)
+        )
+
+    def mtp(active: bool):
+        # fuse([h;e]->H) + e_norm + h_norm + нормы внутреннего слоя + финальная норма слоя MTP
+        return cfg.num_mtp_layers * (
+            2 * H * H + 5 * H + attn() + moe(active)
+        )
+
+    norms_per_layer = 2 * H
+    final_norm = H
+    total = (
+        cfg.vocab_size * H
+        + cfg.n_attn_layers * attn(False)
+        + cfg.n_linear_layers * delta()
+        + cfg.num_hidden_layers * (moe(False) + norms_per_layer)
+        + mtp(False)
+        + final_norm
+        + (0 if cfg.tie_word_embeddings else cfg.vocab_size * H)
+    )
+    active = (
+        cfg.vocab_size * H
+        + cfg.n_attn_layers * attn(True)
+        + cfg.n_linear_layers * delta()
+        + cfg.num_hidden_layers * (moe(True) + norms_per_layer)
+        + mtp(True)
+        + final_norm
+        + (0 if cfg.tie_word_embeddings else cfg.vocab_size * H)
+    )
+    return {
+        "total": total,
+        "active": active,
+        "ratio": total / active,
+        "embeddings": cfg.vocab_size * H,
+        "experts": cfg.num_hidden_layers * cfg.num_experts * expert(cfg.moe_intermediate_size)
+        + cfg.num_hidden_layers * cfg.num_shared_experts * expert(cfg.shared_intermediate_size),
+    }

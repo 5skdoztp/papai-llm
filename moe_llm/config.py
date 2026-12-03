@@ -1,0 +1,172 @@
+"""Конфигурация модели — единый источник истины по размерам.
+
+Экземпляр сериализуется в JSON рядом с чекпоинтом, чтобы воспроизводимость
+не зависела от кода в git.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field, fields
+
+
+@dataclass
+class ModelConfig:
+    # -------- словари --------
+    vocab_size: int = 65536
+    tie_word_embeddings: bool = True
+
+    # -------- остов --------
+    hidden_size: int = 1536
+    num_hidden_layers: int = 12
+    rms_norm_eps: float = 1e-6
+    rope_theta: float = 1_000_000.0
+    max_position_embeddings: int = 4096
+    attention_scaling: float = 1.0
+
+    # -------- полносвязное внимание (GQA + гейт выхода) --------
+    num_attention_heads: int = 12
+    num_key_value_heads: int = 2
+    head_dim: int = 128
+    use_attention_bias: bool = True
+    use_attention_output_gate: bool = True
+
+    # -------- Gated DeltaNet (линейное внимание) --------
+    num_linear_value_heads: int = 12
+    linear_value_head_dim: int = 128
+    linear_conv_kernel: int = 4
+    linear_chunk_size: int = 64
+    # 1 слой полноценного внимания на каждые `linear_layers_ratio` трансформер-слоёв
+    linear_layers_ratio: int = 4
+
+    # -------- MoE --------
+    # 1.994B полных / 0.399B активных (sparse ratio 5.0x)
+    num_experts: int = 112
+    num_experts_per_tok: int = 8  # активных маршрутизируемых эксперта
+    num_shared_experts: int = 1
+    moe_intermediate_size: int = 256
+    shared_intermediate_size: int = 512
+    router_top_k: int = 8  # всегда == num_experts_per_tok
+    use_aux_loss_free_balance: bool = True
+    balance_update_rate: float = 0.001  # шаг контроллера разгрузки (bias)
+    balance_update_interval: int = 100
+    router_dtype_str: str = "float32"
+
+    # -------- MTP (multi-token prediction) --------
+    num_mtp_layers: int = 1
+    mtp_loss_weight: float = 0.1
+
+    # -------- dropout (препринт: держим нулевым) --------
+    hidden_dropout: float = 0.0
+
+    # ---------------- хелперы ----------------
+    @property
+    def q_dim(self) -> int:
+        return self.num_attention_heads * self.head_dim
+
+    @property
+    def kv_dim(self) -> int:
+        return self.num_key_value_heads * self.head_dim
+
+    @property
+    def v_dim(self) -> int:
+        return self.num_linear_value_heads * self.linear_value_head_dim
+
+    @property
+    def n_attn_layers(self) -> int:
+        return self.num_hidden_layers // self.linear_layers_ratio
+
+    @property
+    def n_linear_layers(self) -> int:
+        return self.num_hidden_layers - self.n_attn_layers
+
+    def is_linear_layer(self, i: int) -> bool:
+        """Слой i — линейное внимание (кроме нулевого, как в Qwen3-Next)."""
+        return i % self.linear_layers_ratio != 0
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def save_json(self, path: str) -> None:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(self.to_dict(), f, ensure_ascii=False, indent=2)
+
+    @classmethod
+    def from_json(cls, path: str) -> "ModelConfig":
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in raw.items() if k in known})
+
+    def validate(self) -> None:
+        if self.router_top_k != self.num_experts_per_tok:
+            raise ValueError("router_top_k должен совпадать с num_experts_per_tok")
+        if self.hidden_size % self.num_attention_heads:
+            raise ValueError("hidden_size должен делиться на num_attention_heads")
+        if self.num_attention_heads % self.num_key_value_heads:
+            raise ValueError("num_attention_heads должен делиться на num_key_value_heads")
+        if self.num_linear_value_heads % self.num_attention_heads:
+            raise ValueError(
+                "num_linear_value_heads должен делиться на num_attention_heads "
+                "(GQA в линейном внимании)"
+            )
+        if self.num_experts_per_tok > self.num_experts:
+            raise ValueError("num_experts_per_tok > num_experts")
+
+    def assert_consistent(self) -> None:  # обратная совместимость старых вызовов
+        self.validate()
+
+
+@dataclass
+class TrainConfig:
+    # данные
+    train_manifest: str = "data/ru/train_manifest.json"
+    eval_manifest: str = "data/ru/eval_manifest.json"
+
+    # размеры батча (в токенах): seq_len * accum = токенов на шаг оптимизатора
+    # 16k токенов/шаг — компромисс между качеством и памятью на 16 ГБ
+    seq_len: int = 2048
+    micro_batch_seqs: int = 1
+    gradient_accumulation_steps: int = 8
+
+    # оптимизация
+    optimizer: str = "int8_adamw"
+    lr: float = 1.5e-3
+    min_lr: float = 1.5e-4
+    weight_decay: float = 0.1
+    betas: tuple[float, float] = (0.9, 0.95)
+    eps: float = 1e-8
+    grad_clip: float = 1.0
+    warmup_steps: int = 2000      # 32M токенов
+    # 16k токенов/шаг: 305k шагов = 5B, 610k = 10B токенов
+    max_steps: int = 610_000      # ~10B токенов
+    seed: int = 1234
+
+    # смешанная точность / память
+    dtype: str = "bfloat16"
+    gradient_checkpointing: bool = True
+    torch_compile: bool = False
+
+    # EMA весов (держим в CPU RAM: без fp32 master-весов он реально спасает сходимость)
+    use_ema: bool = True
+    ema_decay: float = 0.9995
+    ema_offload: bool = True
+    ema_update_every: int = 20  # перенос весов на CPU дорогой, каждый шаг не нужен
+
+    # журналирование и чекпоинты
+    log_interval: int = 20
+    eval_interval: int = 2000
+    eval_batches: int = 20
+    save_interval: int = 4000
+    keep_last: int = 3
+    output_dir: str = "runs/qwen38-moe-2b"
+    block_size_cache_mb: int = 4096
+
+
+def load_config(path: str) -> tuple[ModelConfig, TrainConfig]:
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)
+    mc = ModelConfig(**raw.get("model", {}))
+    tc = TrainConfig(**raw.get("train", {}))
+    mc.validate()
+    return mc, tc

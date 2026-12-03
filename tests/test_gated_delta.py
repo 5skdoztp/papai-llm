@@ -1,0 +1,66 @@
+"""Числовая эквивалентность чанкового и наивного Gated DeltaNet."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import torch
+
+from moe_llm.gated_delta import chunk_gated_delta_torch, gated_delta_naive
+
+
+def ref_inputs(B, H, T, K, V, seed=0, decay=1.0):
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    q = torch.randn(B, H, T, K, generator=g, dtype=torch.float64)
+    k = torch.nn.functional.normalize(
+        torch.randn(B, H, T, K, generator=g, dtype=torch.float64), dim=-1
+    )
+    v = torch.randn(B, H, T, V, generator=g, dtype=torch.float64)
+    # alpha в (0,1): log alpha = -softplus(...)  ~ exp(-e^x) — как -exp(A_log)·softplus
+    alpha_log = -decay * torch.nn.functional.softplus(
+        torch.randn(B, H, T, generator=g, dtype=torch.float64) - 1.0
+    )
+    beta = torch.sigmoid(
+        torch.randn(B, H, T, generator=g, dtype=torch.float64)
+    )
+    return q, k, v, alpha_log, beta
+
+
+def main():
+    torch.manual_seed(0)
+    ok = True
+    for (B, H, T, K, V, chunk) in [
+        (2, 3, 24, 32, 48, 8),
+        (1, 2, 12, 16, 16, 4),
+        (1, 2, 17, 16, 16, 8),  # T не делится на chunk
+        (2, 2, 32, 32, 64, 64),  # T == chunk
+        (1, 2, 24, 32, 32, 24),  # T == chunk (один чанк)
+    ]:
+        args = ref_inputs(B, H, T, K, V, seed=T + K + V)
+        ref = gated_delta_naive(*args)
+        got = chunk_gated_delta_torch(*args, chunk=chunk)
+        err = (got - ref).abs().max().item()
+        scale = ref.abs().max().item()
+        status = "OK " if err < 2e-5 * max(1.0, scale) else "FAIL"
+        ok = ok and status == "OK "
+        print(f"{status} B={B} H={H} T={T} K={K} V={V} chunk={chunk:3d} "
+              f"max_err={err:.2e} ref_scale={scale:.2f}")
+
+    # стресс: очень сильный decay (log alpha ~ -20) — проверка на overflow в fp32
+    args = ref_inputs(1, 2, 48, 32, 32, seed=99, decay=20.0)
+    args64 = args
+    ref = gated_delta_naive(*args64)
+    args32 = tuple(a.float() for a in args64)
+    got32 = chunk_gated_delta_torch(*args32, chunk=16)
+    err = (got32.double() - ref).abs().max().item()
+    scale = ref.abs().max().item()
+    status = "OK " if (torch.isfinite(got32).all() and err < 1e-2 * max(1.0, scale)) else "FAIL"
+    ok = ok and status == "OK "
+    print(f"{status} strong-decay fp32: max_err={err:.2e} scale={scale:.2f}")
+    print("ALL OK" if ok else "FAILURES")
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()
