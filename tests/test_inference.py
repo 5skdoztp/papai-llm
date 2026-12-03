@@ -130,6 +130,7 @@ def main():
         m_raw, cfg_raw, meta = load_model(td, device="cpu", dtype="float32")
         assert meta["step"] == 42
         assert meta["ema"] is False
+        assert meta["has_ema"] is True
         assert cfg_raw.vocab_size == cfg.vocab_size
         assert torch.equal(m_raw.embed_tokens.weight.cpu(),
                            raw["embed_tokens.weight"].float())

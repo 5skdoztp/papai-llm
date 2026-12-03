@@ -182,13 +182,13 @@ def main():
     check("скорость генерации", speed_check)
 
     # ---- EMA (только для реального чекпоинта)
-    if not args.random and meta["path"] != "<random>":
+    if not args.random:
         def ema_check():
+            if not meta.get("has_ema"):
+                return "EMA в чекпоинте нет — пропущено"
             model_ema, _, meta_ema = load_model(
                 args.ckpt, device=args.device, dtype=args.dtype, use_ema=True
             )
-            if not meta_ema["ema"]:
-                return "EMA в чекпоинте нет — пропущено"
             out = model_ema(x, use_mtp=False)["logits"]
             assert torch.isfinite(out).all(), "EMA: NaN/Inf"
             return f"EMA-веса загружены, max={out.max().item():.2f}"
