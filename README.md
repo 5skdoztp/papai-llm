@@ -88,7 +88,31 @@ systemctl --user stop llama-server   # или kill <pid>
 .venv/bin/python tests/test_gated_delta.py    # чанковый delta == наивная рекурсия
 .venv/bin/python tests/test_param_count.py    # формулы == реальные веса (meta)
 .venv/bin/python tests/test_model_forward.py  # fwd/bwd, сходимость int8 vs fp32
+.venv/bin/python tests/test_inference.py      # логиты, причинность, генерация, EMA
 ```
+
+## Проверка инференса
+
+```bash
+# быстрые автопроверки: токенизатор, конечность логитов, причинность,
+# детерминизм greedy, скорость, загрузка EMA
+.venv/bin/python tools/infer_check.py --ckpt runs/qwen38-moe-2b/step-4000
+.venv/bin/python tools/infer_check.py --random   # без чекпоинта, крошечная модель
+
+# генерация (по умолчанию — последний чекпоинт из runs/qwen38-moe-2b)
+.venv/bin/python tools/generate.py --prompt "Москва — столица"
+.venv/bin/python tools/generate.py --ckpt runs/qwen38-moe-2b/step-4000 \
+    --prompt "Нейросети — это" --temperature 0 --max-new-tokens 64
+
+# perplexity/loss на eval-корпусе или своём тексте
+.venv/bin/python tools/perplexity.py --eval-bin data/ru/train_eval.bin
+.venv/bin/python tools/perplexity.py --text-file README.md --limit-tokens 200000
+.venv/bin/python tools/perplexity.py --eval-bin data/ru/train_eval.bin --ema
+```
+
+`perplexity.py` считает чистый cross-entropy (без aux/MTP-лоссов), поэтому
+числа сопоставимы между запусками. Генерация идёт без KV-кэша (пересчёт
+префикса) — для проверок этого достаточно; скорость на 2B модели ~10–20 ток/с.
 
 ## Структура
 
@@ -100,7 +124,9 @@ moe_llm/
   optimizer.py — Int8AdamW (m absmax, v в log-шкале), EMA на CPU
   data.py      —FineWeb2-HQ rus / Habr / ruWiki, интерливинг, BPE, mmap
   trainer.py   — цикл: bf16-автокаст, grad accum, cosine, балансировка MoE
-tools/         — count_params.py (поиск конфигураций), build_tokenizer/corpus, smoke
+  inference.py — загрузка чекпоинта, сэмплирование, генерация, perplexity
+tools/         — count_params.py (поиск конфигураций), build_tokenizer/corpus,
+                 smoke, generate, perplexity, infer_check
 train.py       — точка входа
 ```
 

@@ -58,8 +58,10 @@ def rotate_half(x: Tensor) -> Tensor:
 
 def apply_rope(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
     # x: (B,H,T,D), cos/sin: (B,T,D)
-    cos = cos.unsqueeze(1)
-    sin = sin.unsqueeze(1)
+    # cos/sin кэшируются в fp32; без приведения к dtype x результат становится
+    # fp32, и SDPA падает на несовпадении dtype q/k и v вне autocast
+    cos = cos.unsqueeze(1).to(x.dtype)
+    sin = sin.unsqueeze(1).to(x.dtype)
     return x * cos + rotate_half(x) * sin
 
 
@@ -402,7 +404,8 @@ class QwenMoE(nn.Module):
         head = self.embed_tokens if self.cfg.tie_word_embeddings else self.lm_head
         return hidden @ head.weight.t()
 
-    def forward(self, input_ids, positions=None, labels=None, use_mtp=True):
+    def forward(self, input_ids, positions=None, labels=None, use_mtp=True,
+                last_logits_only=False):
         cfg = self.cfg
         B, T = input_ids.shape
         if positions is None:
@@ -420,11 +423,25 @@ class QwenMoE(nn.Module):
             drops.append(aux["dropped"])
             aux_losses.append(aux["aux_loss"])
         hidden_main = self.norm(x)
-        loss = F.cross_entropy(self.lm_logits(hidden_main).view(-1, cfg.vocab_size),
-                               labels.reshape(-1), ignore_index=-100) if labels is not None else None
+        if labels is None and last_logits_only:
+            # инференс: нужен только последний токен — не считаем (T, V) зря
+            main_logits = self.lm_logits(hidden_main[:, -1:])
+        else:
+            main_logits = self.lm_logits(hidden_main)
+        if labels is not None:
+            loss = F.cross_entropy(
+                main_logits.view(-1, cfg.vocab_size),
+                labels.reshape(-1), ignore_index=-100,
+            )
+        else:
+            loss = None
         out = {
-            "logits": None,
+            # при инференсе (labels is None) отдаём логиты; на тренировке
+            # ссылку не держим — тензор и так участвует в CE
+            "logits": main_logits if labels is None else None,
             "loss": loss,
+            # чистый CE без aux/MTP — для perplexity и честного eval
+            "ce": loss,
             "aux": {"load": loads[-1], "loads": loads,
                     "drop": torch.stack(drops).mean()},
         }
