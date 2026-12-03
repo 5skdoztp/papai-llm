@@ -25,6 +25,8 @@ def main():
     ap.add_argument("--steps", type=int, default=None, help="переопределить max_steps")
     ap.add_argument("--seq-len", type=int, default=None)
     ap.add_argument("--accum", type=int, default=None)
+    ap.add_argument("--mb", type=int, default=None, help="micro-batch (посл. в батче)")
+    ap.add_argument("--no-fla", action="store_true", help="отключить Triton-ядро fla")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--no-ema", action="store_true")
@@ -45,6 +47,12 @@ def main():
         tc.seq_len = args.seq_len
     if args.accum:
         tc.gradient_accumulation_steps = args.accum
+    if args.mb:
+        tc.micro_batch_seqs = args.mb
+    if args.no_fla:
+        import moe_llm.gated_delta as _gd
+
+        _gd._USE_FLA = False
     if args.no_ema:
         tc.use_ema = False
     if args.train_manifest:

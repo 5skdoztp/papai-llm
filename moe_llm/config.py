@@ -35,7 +35,10 @@ class ModelConfig:
     num_linear_value_heads: int = 12
     linear_value_head_dim: int = 128
     linear_conv_kernel: int = 4
-    linear_chunk_size: int = 64
+    # чанк для torch-пути; на GPU используется Triton-ядро fla (со своим чанком).
+    # 256 вместо 64: в 4 раза меньше последовательных итераций Python-цикла —
+    # на GPU это последовательная цепочка запусков, она и была узким горлышком
+    linear_chunk_size: int = 256
     # 1 слой полноценного внимания на каждые `linear_layers_ratio` трансформер-слоёв
     linear_layers_ratio: int = 4
 
@@ -49,7 +52,8 @@ class ModelConfig:
     router_top_k: int = 8  # всегда == num_experts_per_tok
     use_aux_loss_free_balance: bool = True
     balance_update_rate: float = 0.001  # шаг контроллера разгрузки (bias)
-    balance_update_interval: int = 100
+    balance_update_interval: int = 20   # на 100 шагах smoke-прогона контроллер
+                                        # вообще не сработал — чаще и безопаснее
     router_dtype_str: str = "float32"
 
     # -------- MTP (multi-token prediction) --------

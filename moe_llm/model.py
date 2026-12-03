@@ -164,7 +164,8 @@ class GatedDeltaNet(nn.Module):
         alpha_log = (dt.float() * a[None, None]).transpose(1, 2)  # (B,nv,T)
         beta = torch.sigmoid(self.b_proj(x).float()).transpose(1, 2)  # (B,nv,T)
 
-        o = chunk_gated_delta(q, k, v, alpha_log, beta)  # (B,nv,T,vd)
+        o = chunk_gated_delta(q, k, v, alpha_log, beta,
+                              chunk=self.cfg.linear_chunk_size)
         o = o.transpose(1, 2).reshape(B, T, self.nv, self.vd)
         o = self.g_norm(o) * torch.sigmoid(z.reshape(B, T, self.nv, self.vd))
         return self.o_proj(o.reshape(B, T, self.v_dim))

@@ -132,10 +132,16 @@ class Trainer:
 
     # ---- шаг ----
     def _batch(self) -> tuple[torch.Tensor, torch.Tensor]:
-        x, y = self.train_ds.random_block(self.rng)
+        """micro_batch_seqs окон в одном батче: крупнее ядра — меньше оверхеда."""
+        mb = max(1, self.tc.micro_batch_seqs)
+        xs, ys = [], []
+        for _ in range(mb):
+            x, y = self.train_ds.random_block(self.rng)
+            xs.append(torch.from_numpy(x))
+            ys.append(torch.from_numpy(y))
         return (
-            torch.from_numpy(x).unsqueeze(0).to(self.device, non_blocking=True),
-            torch.from_numpy(y).unsqueeze(0).to(self.device, non_blocking=True),
+            torch.stack(xs).to(self.device, non_blocking=True),
+            torch.stack(ys).to(self.device, non_blocking=True),
         )
 
     def train_step(self) -> dict:
@@ -189,7 +195,9 @@ class Trainer:
     def fit(self) -> None:
         tc = self.tc
         t0 = time.time()
-        tok_per_step = tc.seq_len * tc.gradient_accumulation_steps
+        tok_per_step = (
+            tc.seq_len * tc.micro_batch_seqs * tc.gradient_accumulation_steps
+        )
         for self.step in range(self.step + 1, tc.max_steps + 1):
             for group in self.opt.param_groups:
                 group["lr"] = cosine_lr(

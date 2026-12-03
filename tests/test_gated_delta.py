@@ -36,6 +36,7 @@ def main():
         (1, 2, 17, 16, 16, 8),  # T не делится на chunk
         (2, 2, 32, 32, 64, 64),  # T == chunk
         (1, 2, 24, 32, 32, 24),  # T == chunk (один чанк)
+        (2, 2, 300, 32, 48, 256),  # рабочий чанк 256, хвост 44
     ]:
         args = ref_inputs(B, H, T, K, V, seed=T + K + V)
         ref = gated_delta_naive(*args)
@@ -46,6 +47,28 @@ def main():
         ok = ok and status == "OK "
         print(f"{status} B={B} H={H} T={T} K={K} V={V} chunk={chunk:3d} "
               f"max_err={err:.2e} ref_scale={scale:.2f}")
+
+    # torch-путь против Triton-ядра fla (только на GPU; bf16 -> грубее допуск)
+    if torch.cuda.is_available():
+        try:
+            from fla.ops.gated_delta_rule import chunk_gated_delta_rule  # noqa: F401
+
+            B, H, T, K, V = 2, 4, 256, 64, 64
+            args = ref_inputs(B, H, T, K, V, seed=7)
+            ref = gated_delta_naive(*args)
+            got = chunk_gated_delta_torch(*args, chunk=256)
+            args16 = tuple(a.to(torch.bfloat16).cuda() for a in args)
+            from moe_llm.gated_delta import chunk_gated_delta
+
+            o_fla = chunk_gated_delta(*args16, use_fla=True)
+            o_t = chunk_gated_delta(*args16, use_fla=False)
+            e_fl = (o_fla.double().cpu() - ref).abs().max().item()
+            e_tt = (o_t.double().cpu() - ref).abs().max().item()
+            status = "OK " if e_fl < 5e-2 else "FAIL"
+            ok = ok and status == "OK "
+            print(f"{status} fla vs naive: max_err={e_fl:.2e}  (torch-bf16: {e_tt:.2e})")
+        except ImportError:
+            print("SKIP fla (не установлен)")
 
     # стресс: очень сильный decay (log alpha ~ -20) — проверка на overflow в fp32
     args = ref_inputs(1, 2, 48, 32, 32, seed=99, decay=20.0)

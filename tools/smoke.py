@@ -57,6 +57,8 @@ def main():
     ap.add_argument("--steps", type=int, default=30)
     ap.add_argument("--seq-len", type=int, default=1024)
     ap.add_argument("--accum", type=int, default=4)
+    ap.add_argument("--mb", type=int, default=1, help="micro-batch (последовательностей в батче)")
+    ap.add_argument("--no-fla", action="store_true", help="отключить Triton-ядро fla")
     args = ap.parse_args()
 
     OUT.mkdir(parents=True, exist_ok=True)
@@ -74,6 +76,11 @@ def main():
         print("сборка smoke-корпуса (~30M токенов)...")
         tokenize_corpus(tok, DEFAULT_SOURCES, str(corpus), 25_000_000, seed=0)
         tokenize_corpus(tok, DEFAULT_SOURCES, str(corpus) + "_eval", 3_000_000, seed=1)
+
+    if args.no_fla:
+        import moe_llm.gated_delta as _gd
+
+        _gd._USE_FLA = False
 
     if args.tiny:
         mc = ModelConfig(
@@ -94,6 +101,7 @@ def main():
         train_manifest=str(corpus.with_suffix(".bin")),
         eval_manifest=str(OUT / "train_eval.bin"),
         seq_len=args.seq_len,
+        micro_batch_seqs=args.mb,
         gradient_accumulation_steps=args.accum,
         max_steps=args.steps,
         warmup_steps=5,
@@ -108,6 +116,13 @@ def main():
     device = args.device or ("cuda" if __import__("torch").cuda.is_available() else "cpu")
     tr = Trainer(mc, tc, device=device)
     tr.fit()
+    if device == "cuda":
+        import torch
+
+        print(
+            f"VRAM peak: alloc {torch.cuda.max_memory_allocated()/2**30:.1f} GiB"
+            f" / reserved {torch.cuda.max_memory_reserved()/2**30:.1f} GiB"
+        )
     print(f"smoke готов за {time.time()-t0:.0f} c")
 
 

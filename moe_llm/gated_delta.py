@@ -17,7 +17,12 @@ from torch import Tensor
 
 
 def gated_delta_naive(q, k, v, alpha_log, beta, scale=None):
-    """Эталон: построчный цикл. q,k: (B,H,T,K); v: (B,H,T,V); alpha_log,beta: (B,H,T)."""
+    """Эталон: построчный цикл. q,k: (B,H,T,K); v: (B,H,T,V); alpha_log,beta: (B,H,T).
+
+    Рекуррентное определение Gated DeltaNet (Yang et al., 2024; как в fla):
+        S_t = α_t S_{t-1} (I − β_t k_t k_t^T) + β_t v_t k_t^T
+    т.е. старое значение вычитается уже из затухшего состояния.
+    """
     B, H, T, K = q.shape
     V = v.shape[-1]
     if scale is None:
@@ -31,8 +36,9 @@ def gated_delta_naive(q, k, v, alpha_log, beta, scale=None):
         qt = q[:, :, t]
         at = alpha_log[:, :, t].exp()[..., None, None]  # (B,H,1,1)
         bt = beta[:, :, t][..., None]         # (B,H,1)
-        pred = (state * kt[..., None, :]).sum(-1)      # (B,H,V)
-        state = state * at + (bt * (vt - pred))[..., None] * kt[..., None, :]
+        state = state * at
+        pred = (state * kt[..., None, :]).sum(-1)      # (B,H,V) — из затухшего S
+        state = state + (bt * (vt - pred))[..., None] * kt[..., None, :]
         out[:, :, t] = (state * qt[..., None, :]).sum(-1)
     return out
 
@@ -43,10 +49,11 @@ def chunk_gated_delta_torch(q, k, v, alpha_log, beta, scale=None, chunk=64):
     q,k: (B,H,T,K)  v: (B,H,T,V)  alpha_log,beta: (B,H,T)
     Возвращает o: (B,H,T,V). Обратное распространение — через autograd.
 
-    Математика (внутри чанка, g_i = cumsum log alpha):
+    Математика (внутри чанка, g_i = cumsum log alpha; рекурсия Yang et al.,
+    старое значение вычитается из затухшего состояния — совпадает с fla):
         S_i = P_i S0 + Σ_{j<=i} exp(g_i - g_j) d_j k_j^T
-        d_i = β_i v_i - β_i exp(g_{i-1}) S0 k_i
-              - β_i Σ_{l<i} exp(g_{i-1} - g_l) ⟨k_l,k_i⟩ d_l
+        d_i = β_i v_i - β_i exp(g_i) S0 k_i
+              - Σ_{l<i} β_i exp(g_i - g_l) ⟨k_l,k_i⟩ d_l
     Все экспоненты — из non-positive аргументов (g монотонно убывает), так что
     overflow невозможен даже при очень сильном decay.
     """
@@ -80,30 +87,29 @@ def chunk_gated_delta_torch(q, k, v, alpha_log, beta, scale=None, chunk=64):
     beta = beta.view(B, H, n_chunks, C)
 
     g = alpha_log.cumsum(-1)                            # (B,H,NC,C)
-    gp = F.pad(g[..., :-1], (1, 0))                     # g_{i-1}, 0 для i=0
     eye = torch.eye(C, device=dev, dtype=work)
     state = q.new_zeros(B, H, V, K)
     out = q.new_empty(B, H, n_chunks, C, V)
 
     for c in range(n_chunks):
         q_c, k_c, v_c = q[:, :, c], k[:, :, c], v[:, :, c]
-        g_c, gp_c, b_c = g[:, :, c], gp[:, :, c], beta[:, :, c]
+        g_c, b_c = g[:, :, c], beta[:, :, c]
 
-        # A = I + diag(β) ⊙ tril( exp(g_{i-1} - g_j) ⊙ K K^T, -1 )
+        # ratio[i,l] = exp(g_i - g_l) ≤ 1 (g убывает по индексу)
+        ratio = torch.exp(g_c.unsqueeze(-1) - g_c.unsqueeze(-2))  # (B,H,C,C)
+        # A = I + diag(β) ⊙ tril( ratio ⊙ K K^T, -1 )
         kk = k_c @ k_c.transpose(-1, -2)
-        ratio_prev = torch.exp(gp_c.unsqueeze(-1) - g_c.unsqueeze(-2))  # (B,H,C,C)
-        A = b_c.unsqueeze(-1) * (kk * ratio_prev).tril(-1) + eye
-        # rhs = diag(β) V − diag(β·exp(g_{i-1})) K S0^T
+        A = b_c.unsqueeze(-1) * (kk * ratio).tril(-1) + eye
+        # rhs = diag(β) V − diag(β·exp(g)) K S0^T
         rhs = b_c.unsqueeze(-1) * v_c - (
-            (b_c * torch.exp(gp_c)).unsqueeze(-1) * (k_c @ state.transpose(-1, -2))
+            (b_c * torch.exp(g_c)).unsqueeze(-1) * (k_c @ state.transpose(-1, -2))
         )
         D = torch.linalg.solve_triangular(A, rhs, upper=False, unitriangular=True)
 
-        # O = diag(exp(g)) (Q S0^T) + tril_incl( exp(g_i - g_j) ⊙ Q K^T ) D
+        # O = diag(exp(g)) (Q S0^T) + tril_incl( ratio ⊙ Q K^T ) D
         qk = q_c @ k_c.transpose(-1, -2)
-        ratio_out = torch.exp(g_c.unsqueeze(-1) - g_c.unsqueeze(-2))
         o_c = torch.exp(g_c).unsqueeze(-1) * (q_c @ state.transpose(-1, -2))
-        o_c = o_c + (qk * ratio_out).tril() @ D
+        o_c = o_c + (qk * ratio).tril() @ D
         out[:, :, c] = o_c
 
         # S_C = exp(g_C) S0 + Σ_j exp(g_C - g_j) d_j k_j^T
@@ -116,17 +122,41 @@ def chunk_gated_delta_torch(q, k, v, alpha_log, beta, scale=None, chunk=64):
     return o.to(out_dtype)
 
 
-def chunk_gated_delta(q, k, v, alpha_log, beta, scale=None):
-    """Диспетчер: fla -> torch-эталон."""
-    try:
+_USE_FLA: bool | None = None
+
+
+def _fla_available() -> bool:
+    global _USE_FLA
+    if _USE_FLA is None:
+        try:
+            from fla.ops.gated_delta_rule import chunk_gated_delta_rule  # noqa: F401
+
+            _USE_FLA = True
+        except ImportError:
+            _USE_FLA = False
+    return _USE_FLA
+
+
+def chunk_gated_delta(q, k, v, alpha_log, beta, scale=None, chunk=64,
+                      use_fla: bool | None = None):
+    """Диспетчер: Triton-ядро fla (CUDA) -> torch-реализация (везде остальное).
+
+    fla даёт на порядок меньшую константу на GPU (ядро вместо Python-цикла по
+    чанкам); torch-путь численно эквивалентен (tests/test_gated_delta.py) и
+    служит эталоном для fla: тест сравнивает оба пути между собой.
+    """
+    if use_fla is None:
+        use_fla = q.is_cuda and _fla_available()
+    if use_fla:
         from fla.ops.gated_delta_rule import chunk_gated_delta_rule  # type: ignore
 
-        # fla ожидает (B,T,H,·); возвращает (o, None)
+        # fla ожидает (B,T,H,·); возвращает (o, final_state)
         o, _ = chunk_gated_delta_rule(
-            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
-            g=alpha_log.transpose(1, 2), beta=beta.transpose(1, 2),
+            q.transpose(1, 2).contiguous(), k.transpose(1, 2).contiguous(),
+            v.transpose(1, 2).contiguous(),
+            g=alpha_log.transpose(1, 2).contiguous(),
+            beta=beta.transpose(1, 2).contiguous(),
             scale=scale,
         )
         return o.transpose(1, 2)
-    except ImportError:
-        return chunk_gated_delta_torch(q, k, v, alpha_log, beta, scale=scale)
+    return chunk_gated_delta_torch(q, k, v, alpha_log, beta, scale=scale, chunk=chunk)
