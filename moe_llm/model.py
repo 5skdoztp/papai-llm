@@ -387,6 +387,16 @@ class QwenMoE(nn.Module):
         elif isinstance(m, nn.Embedding):
             nn.init.normal_(m.weight, std=0.02)
 
+    def router_bias_fp32(self) -> None:
+        """Оставить router_bias в fp32 после .to(bf16)/resume.
+
+        Шаг контроллера балансировки 0.001, а bf16 при значениях ~0.5 имеет
+        разрешение ~0.002 — при загрузке чекпоинта шаг бы терялся.
+        """
+        for m in self.modules():
+            if hasattr(m, "router_bias"):
+                m.router_bias = m.router_bias.float()
+
     # ---------- выходы ----------
     def lm_logits(self, hidden: Tensor) -> Tensor:
         head = self.embed_tokens if self.cfg.tie_word_embeddings else self.lm_head

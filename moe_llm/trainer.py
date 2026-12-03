@@ -72,6 +72,7 @@ def load_ckpt(path: str, model: QwenMoE, opt: Int8AdamW | None, ema: EMA | None,
     # strict=True был бы идеален, но старые чекпоинты могут не иметь буферов
     # (router_bias); поэтому сообщаем о расхождениях явно, а не молча
     res = model.load_state_dict(state["model"], strict=False)
+    model.router_bias_fp32()
     if res.missing_keys:
         print(f"внимание: в чекпоинте нет ключей: {res.missing_keys[:5]}")
     if res.unexpected_keys:
@@ -112,6 +113,7 @@ class Trainer:
         self.dtype = torch.bfloat16 if tc.dtype == "bfloat16" else torch.float16
 
         self.model = QwenMoE(mc).to(self.device, self.dtype)
+        self.model.router_bias_fp32()
         if tc.gradient_checkpointing:
             self._enable_checkpointing()
 

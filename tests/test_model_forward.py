@@ -113,7 +113,15 @@ def main():
     loads = [out["aux"]["load"]]
     model.update_moe_balance(loads)
     _ = model(ids, labels=ids)
-    print("OK: forward/backward/int8-adamw/balance")
+    b = model.layers[0].moe.router_bias
+    assert b.dtype == torch.float32, f"router_bias после шага = {b.dtype}, ожидали fp32"
+    # resume: буфер должен вернуться в fp32 после загрузки в bf16-модель
+    model_bf16 = QwenMoE(cfg).to(torch.bfloat16)
+    model_bf16.load_state_dict(model.state_dict())
+    assert model_bf16.layers[0].moe.router_bias.dtype == torch.bfloat16
+    model_bf16.router_bias_fp32()
+    assert model_bf16.layers[0].moe.router_bias.dtype == torch.float32
+    print("OK: forward/backward/int8-adamw/balance/router_bias-fp32")
 
 
 if __name__ == "__main__":
