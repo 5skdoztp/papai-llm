@@ -65,7 +65,13 @@ def shutil_rmtree(path: Path) -> None:
 def load_ckpt(path: str, model: QwenMoE, opt: Int8AdamW | None, ema: EMA | None,
               rng: random.Random) -> int:
     state = torch.load(path, map_location="cpu", weights_only=False)
-    model.load_state_dict(state["model"], strict=False)
+    # strict=True был бы идеален, но старые чекпоинты могут не иметь буферов
+    # (router_bias); поэтому сообщаем о расхождениях явно, а не молча
+    res = model.load_state_dict(state["model"], strict=False)
+    if res.missing_keys:
+        print(f"внимание: в чекпоинте нет ключей: {res.missing_keys[:5]}")
+    if res.unexpected_keys:
+        print(f"внимание: лишние ключи в чекпоинте: {res.unexpected_keys[:5]}")
     if opt is not None and state.get("optimizer"):
         try:
             opt.load_state_dict(state["optimizer"])
@@ -150,6 +156,7 @@ class Trainer:
         self.opt.zero_grad(set_to_none=True)
         total_loss = 0.0
         loads = None
+        drop = 0.0
         for _ in range(tc.gradient_accumulation_steps):
             x, y = self._batch()
             with torch.autocast(self.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
@@ -160,6 +167,7 @@ class Trainer:
             loss = loss / tc.gradient_accumulation_steps
             loss.backward()
             total_loss += loss.item()
+            drop += float(out["aux"]["drop"])
             # усредняем загрузку экспертов по шагам накопления (по каждому слою)
             step_loads = torch.stack(out["aux"]["loads"]).detach()  # (L, E)
             loads = step_loads if loads is None else loads + step_loads
@@ -168,7 +176,11 @@ class Trainer:
         self.opt.step()
         if self.ema is not None and self.step % tc.ema_update_every == 0:
             self.ema.update(self.model)
-        return {"loss": total_loss, "loads": [loads[i] for i in range(loads.shape[0])]}
+        return {
+            "loss": total_loss,
+            "loads": [loads[i] for i in range(loads.shape[0])],
+            "drop": drop / tc.gradient_accumulation_steps,
+        }
 
     # ---- eval ----
     @torch.no_grad()
@@ -214,7 +226,8 @@ class Trainer:
                 lr = self.opt.param_groups[0]["lr"]
                 print(
                     f"step {self.step:>7}/{tc.max_steps}  loss {stats['loss']:.4f}  "
-                    f"lr {lr:.2e}  tok/s {tps/1000:.1f}k  load_ent {ent:.3f}",
+                    f"lr {lr:.2e}  tok/s {tps/1000:.1f}k  load_ent {ent:.3f}  "
+                    f"drop {stats['drop']*100:.1f}%",
                     flush=True,
                 )
             if self.eval_ds is not None and self.step % tc.eval_interval == 0:

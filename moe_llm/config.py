@@ -51,9 +51,17 @@ class ModelConfig:
     shared_intermediate_size: int = 512
     router_top_k: int = 8  # всегда == num_experts_per_tok
     use_aux_loss_free_balance: bool = True
+    # Небольшой Switch-style aux-loss: даёт роутеру прямой градиент на
+    # равномерность уже на первых шагах. Один bias-контроллер не успевает:
+    # при малом разбросе логитов bias становится главным членом top-k и
+    # фиксирует одни и те же эксперты (наблюдали drop 83% к шагу 6).
+    router_aux_loss_coef: float = 0.01
     balance_update_rate: float = 0.001  # шаг контроллера разгрузки (bias)
-    balance_update_interval: int = 20   # на 100 шагах smoke-прогона контроллер
-                                        # вообще не сработал — чаще и безопаснее
+    balance_update_interval: int = 1    # DeepSeek-V3 обновляет bias каждый шаг;
+                                        # при 20+ роутер успевал «схлопнуться»
+    # предел слотов на эксперта = factor * (n*k/E). Защита памяти от перекоса:
+    # без него maxc растёт и паддинг (E*maxc, H) съедает VRAM. 0 — без предела.
+    moe_capacity_factor: float = 2.0
     router_dtype_str: str = "float32"
 
     # -------- MTP (multi-token prediction) --------

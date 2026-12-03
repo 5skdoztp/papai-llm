@@ -42,8 +42,7 @@ class Int8AdamW(Optimizer):
             raise ValueError("lr должен быть > 0")
         defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
         super().__init__(params, defaults)
-        self.exact = exact
-        self._steps: dict[int, int] = {}
+        self.exact = exact  # fp32-состояния (отладка/сверка), без экономии памяти
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -58,7 +57,9 @@ class Int8AdamW(Optimizer):
                 if not st:
                     n = p.numel()
                     nb = (n + BLOCK - 1) // BLOCK
-                    st.update(numel=n, n_blocks=nb)
+                    # step живёт в state: Optimizer.state_dict его сохраняет,
+                    # поэтому bias-коррекция корректна после --resume
+                    st.update(numel=n, n_blocks=nb, step=0)
                     if self.exact:
                         st["m_f"] = torch.zeros(n, dtype=torch.float32, device=p.device)
                         st["v_f"] = torch.zeros(n, dtype=torch.float32, device=p.device)
@@ -69,8 +70,8 @@ class Int8AdamW(Optimizer):
                         # первое обновление перезапишет его корректно
                         st["l_q"] = torch.zeros(nb * BLOCK, dtype=torch.int8, device=p.device)
                         st["l_s"] = torch.zeros(nb, dtype=torch.float32, device=p.device)
-                self._steps[id(p)] = self._steps.get(id(p), 0) + 1
-                t = self._steps[id(p)]
+                st["step"] += 1
+                t = st["step"]
                 bc1 = 1 - beta1**t
                 bc2 = 1 - beta2**t
                 if self.exact:
@@ -84,29 +85,25 @@ class Int8AdamW(Optimizer):
     def _adam_exact(p, st, b1, b2, lr, eps, wd, bc1, bc2) -> None:
         """Сверочный режим: fp32-состояния (ссылочная реализация)."""
         g = p.grad.detach().reshape(-1).float()
-        if wd:
-            g = g + wd * p.detach().reshape(-1).float()
         st["m_f"].mul_(b1).add_(g, alpha=1 - b1)
         st["v_f"].mul_(b2).addcmul_(g, g, value=1 - b2)
         step = lr * (st["m_f"] / bc1) / ((st["v_f"] / bc2).sqrt() + eps)
-        p.add_((-step).view_as(p).to(p.dtype))
+        with torch.no_grad():
+            p.mul_(1 - lr * wd)  # развязанный weight decay, как в AdamW
+            p.add_((-step).view_as(p).to(p.dtype))
 
     @staticmethod
     def _adam_int8(p, st, b1, b2, lr, eps, wd, bc1, bc2, t) -> None:
         n, nb = st["numel"], st["n_blocks"]
         grad = p.grad.detach().reshape(-1).float()
-        if wd:
-            grad = grad + wd * p.detach().reshape(-1).float()
         # выравниваем число строк под BLOCK
         pad = nb * BLOCK - n
         if pad:
             grad = torch.cat((grad, grad.new_zeros(pad)))
         grad = grad.view(nb, BLOCK)
 
-        out = p.detach().reshape(-1).clone().float()
-        if pad:
-            out = torch.cat((out, out.new_zeros(pad)))
-
+        p_flat = p.detach().reshape(-1)
+        decay = 1 - lr * wd if wd else 1.0
         m_q, m_s, l_q, l_s = st["m_q"], st["m_s"], st["l_q"], st["l_s"]
         rows = max(1, CHUNK // BLOCK)
         for s0 in range(0, nb, rows):
@@ -128,7 +125,13 @@ class Int8AdamW(Optimizer):
             m_hat = m / bc1
             v_hat = v / bc2
             step = lr * m_hat / (v_hat.sqrt() + eps)
-            out[sl].view(e - s, BLOCK).sub_(step)
+
+            # обновляем параметр сразу по чанку: без fp32-копии всего
+            # тензора (для embedding это была лишняя ~1 ГБ на шаг)
+            lo = s * BLOCK
+            hi = min(e * BLOCK, n)
+            chunk = p_flat[lo:hi].float().mul_(decay).sub_(step.reshape(-1)[: hi - lo])
+            p_flat[lo:hi] = chunk.to(p.dtype)
 
             mq_new, ms_new = _quantize_absmax(m)
             l_new = v.clamp_min(V_TINY).log()
@@ -137,10 +140,6 @@ class Int8AdamW(Optimizer):
             m_s[s:e] = ms_new
             l_q[sl] = lq_new.reshape(-1)
             l_s[s:e] = ls_new
-
-        if pad:
-            out = out[:n]
-        p.copy_(out.view_as(p).to(p.dtype))
 
 
 class EMA:

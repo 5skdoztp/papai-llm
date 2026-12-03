@@ -152,13 +152,17 @@ def chunk_gated_delta(q, k, v, alpha_log, beta, scale=None, chunk=64,
     if use_fla:
         from fla.ops.gated_delta_rule import chunk_gated_delta_rule  # type: ignore
 
-        # fla ожидает (B,T,H,·); возвращает (o, final_state)
+        # fla ожидает (B,T,H,·); возвращает (o, final_state).
+        # Все входы (включая g/beta) приводим к одному dtype: Triton-ядро
+        # падает на tl.dot(fp32, bf16), если dtype смешаны.
+        dt = v.dtype
+        qf, kf, vf = q.to(dt), k.to(dt), v.to(dt)
+        g = alpha_log.transpose(1, 2).to(dt).contiguous()
+        b = beta.transpose(1, 2).to(dt).contiguous()
         o, _ = chunk_gated_delta_rule(
-            q.transpose(1, 2).contiguous(), k.transpose(1, 2).contiguous(),
-            v.transpose(1, 2).contiguous(),
-            g=alpha_log.transpose(1, 2).contiguous(),
-            beta=beta.transpose(1, 2).contiguous(),
-            scale=scale,
+            qf.transpose(1, 2).contiguous(), kf.transpose(1, 2).contiguous(),
+            vf.transpose(1, 2).contiguous(),
+            g=g, beta=b, scale=scale,
         )
         return o.transpose(1, 2)
     return chunk_gated_delta_torch(q, k, v, alpha_log, beta, scale=scale, chunk=chunk)

@@ -8,6 +8,11 @@
     python3 tools/smoke.py
 """
 
+import os
+
+# снижает фрагментацию и пик VRAM при int8-состояниях (важно на 16 ГБ)
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import sys
 import time
 from pathlib import Path
@@ -104,7 +109,8 @@ def main():
         micro_batch_seqs=args.mb,
         gradient_accumulation_steps=args.accum,
         max_steps=args.steps,
-        warmup_steps=5,
+        # короткий прогон — быстрый разгон; длинный (тест сходимости) — плавный
+        warmup_steps=min(50, max(1, args.steps // 5)),
         log_interval=1,
         eval_interval=15,
         eval_batches=5,

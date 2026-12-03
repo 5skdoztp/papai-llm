@@ -156,8 +156,11 @@ class GatedDeltaNet(nn.Module):
         q = q.view(B, T, self.nh, self.hd).transpose(1, 2)
         k = k.view(B, T, self.nh, self.hd).transpose(1, 2)
         v = v.view(B, T, self.nv, self.vd).transpose(1, 2)
-        q = F.normalize(q, p=2, dim=-1)
-        k = F.normalize(k, p=2, dim=-1)
+        # normalize считает во fp32 (устойчивее) и под autocast возвращает fp32;
+        # возвращаем q/k к dtype v, иначе fla получает смесь fp32/bf16
+        vdt = v.dtype
+        q = F.normalize(q.float(), p=2, dim=-1).to(vdt)
+        k = F.normalize(k.float(), p=2, dim=-1).to(vdt)
 
         dt = F.softplus(self.dt_proj(x))                          # (B,T,nv)
         a = -self.A_log.float().exp()                             # (nv,)
@@ -230,16 +233,20 @@ class MoEBlock(nn.Module):
         mean = load.mean()
         delta = torch.where(load > mean, -torch.ones_like(load), torch.ones_like(load))
         self.router_bias += r * delta
+        # центрируем: абсолютный сдвиг не влияет на top-k, но без этого bias
+        # копит дрейф и в bf16 теряет разрешение (а в пределе фиксирует top-k).
+        self.router_bias -= self.router_bias.mean()
 
     def forward(self, x: Tensor) -> tuple[Tensor, dict]:
         cfg = self.cfg
         B, T, H = x.shape
         n = B * T
+        k = cfg.router_top_k
         x2d = x.reshape(n, H)
 
         logits = self.router(x2d).float()
         scores = torch.sigmoid(logits) + self.router_bias.float()
-        topk = scores.topk(cfg.router_top_k, dim=-1)  # (n,k)
+        topk = scores.topk(k, dim=-1)  # (n,k)
         ids = topk.indices
         w = torch.softmax(logits.gather(-1, ids), dim=-1)
         w = w / w.sum(-1, keepdim=True)
@@ -249,6 +256,13 @@ class MoEBlock(nn.Module):
         load.scatter_add_(0, ids.reshape(-1), w.new_ones(ids.numel()))
         load = load / n
 
+        # Switch-style aux-loss (градиент только по вероятностям роутера).
+        # f_i — доля токенов, выбравших эксперта (hard, без градиента),
+        # P_i — средняя вероятность эксперта. Минимум достигается при f_i*P_i = const.
+        f = load / k
+        probs = torch.sigmoid(logits)
+        aux_loss = (f * probs.mean(0)).sum() * cfg.num_experts
+
         flat_ids = ids.reshape(-1)
         order = torch.argsort(flat_ids, stable=True)
         sorted_ids = flat_ids[order]
@@ -256,13 +270,31 @@ class MoEBlock(nn.Module):
         maxc = int(counts.max().item())
         if maxc == 0:
             out = torch.zeros_like(x2d)
-            return out.view(B, T, H), {"load": load}
+            return out.view(B, T, H), {
+                "load": load, "dropped": load.new_zeros(()), "aux_loss": aux_loss,
+            }
+
+        # capacity factor: жёсткий предел слотов на эксперта. Без него при
+        # перекосе роутера maxc растёт и паддинг (E*maxc, H) съедает всю VRAM
+        # (ровно это случилось на smoke: load_ent 0.5 -> OOM).
+        cap = maxc
+        if cfg.moe_capacity_factor > 0:
+            cap = max(1, int(cfg.moe_capacity_factor * n * k / cfg.num_experts))
+        dropped = load.new_zeros(())
+        if maxc > cap:
+            starts0 = counts.cumsum(0) - counts
+            pos0 = torch.arange(flat_ids.numel(), device=x.device) - starts0.repeat_interleave(counts)
+            keep = pos0 < cap
+            dropped = 1.0 - keep.float().mean()
+            order, sorted_ids = order[keep], sorted_ids[keep]
+            counts = counts.clamp_max(cap)
+            maxc = cap
 
         starts = counts.cumsum(0) - counts
-        pos = torch.arange(n * cfg.router_top_k, device=x.device) - starts.repeat_interleave(counts)
+        pos = torch.arange(sorted_ids.numel(), device=x.device) - starts.repeat_interleave(counts)
         slot = sorted_ids * maxc + pos
 
-        src = order.div(cfg.router_top_k, rounding_mode="floor")
+        src = order.div(k, rounding_mode="floor")
         rep = x2d[src]
         w_sorted = w.reshape(-1)[order]              # (n*k,) веса в порядке сортировки
         padded = rep.new_zeros(cfg.num_experts * maxc, H)
@@ -278,7 +310,9 @@ class MoEBlock(nn.Module):
 
         for e in self.shared:
             acc = acc + e(x2d)
-        return acc.view(B, T, H), {"load": load}
+        return acc.view(B, T, H), {
+            "load": load, "dropped": dropped, "aux_loss": aux_loss,
+        }
 
 
 class DecoderLayer(nn.Module):
@@ -365,13 +399,22 @@ class QwenMoE(nn.Module):
         x = self.embed_tokens(input_ids)
         losses: dict[str, Tensor] = {}
         loads: list[Tensor] = []
+        drops: list[Tensor] = []
+        aux_losses: list[Tensor] = []
         for layer in self.layers:
             x, aux = layer(x, positions, mask)
             loads.append(aux["load"])
+            drops.append(aux["dropped"])
+            aux_losses.append(aux["aux_loss"])
         hidden_main = self.norm(x)
         loss = F.cross_entropy(self.lm_logits(hidden_main).view(-1, cfg.vocab_size),
                                labels.reshape(-1), ignore_index=-100) if labels is not None else None
-        out = {"logits": None, "loss": loss, "aux": {"load": loads[-1], "loads": loads}}
+        out = {
+            "logits": None,
+            "loss": loss,
+            "aux": {"load": loads[-1], "loads": loads,
+                    "drop": torch.stack(drops).mean()},
+        }
 
         if use_mtp and cfg.num_mtp_layers and labels is not None:
             # MTP-слой i: вход [h_t ; emb(x_{t+1})], цель — x_{t+2+i}
@@ -379,19 +422,30 @@ class QwenMoE(nn.Module):
             for i, mtp in enumerate(self.mtp):
                 h, m_aux = mtp(x, self.embed_tokens(shifted), positions, mask)
                 loads.append(m_aux["load"])
+                drops.append(m_aux["dropped"])
+                aux_losses.append(m_aux["aux_loss"])
                 shift2 = torch.roll(labels, shifts=-(i + 1), dims=1)
                 shift2[:, -(i + 1):] = -100
                 l = F.cross_entropy(self.lm_logits(h).view(-1, cfg.vocab_size),
                                     shift2.reshape(-1), ignore_index=-100)
                 losses[f"mtp{i}"] = l
+        # aux-loss балансировки добавляем к основному лоссу: градиент получает
+        # только роутер, и он сразу противодействует «схлопыванию» экспертов
+        if loss is not None and aux_losses and cfg.router_aux_loss_coef > 0:
+            loss = loss + cfg.router_aux_loss_coef * torch.stack(aux_losses).mean()
+            out["loss"] = loss
         out["mtp_losses"] = losses
         return out
 
     # ---------- сервис ----------
     @torch.no_grad()
     def update_moe_balance(self, loads: list[Tensor]) -> None:
-        for layer, load in zip(self.layers, loads):
+        """loads: по одному тензору загрузки на каждый MoE-блок (слои, затем MTP)."""
+        n = len(self.layers)
+        for layer, load in zip(self.layers, loads[:n]):
             layer.moe.update_balance(load)
+        for head, load in zip(self.mtp, loads[n:]):
+            head.layer.moe.update_balance(load)
 
     def trainable_groups(self, weight_decay: float):
         """No-decay: norm/conv-весы, A_log, bias'ы; остальное — с decay."""
