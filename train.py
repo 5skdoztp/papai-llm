@@ -8,7 +8,7 @@
 
 import os
 
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
 import argparse
 import sys
@@ -36,6 +36,7 @@ def main():
     ap.add_argument("--no-ema", action="store_true")
     ap.add_argument("--train-manifest", default=None)
     ap.add_argument("--eval-manifest", default=None)
+    ap.add_argument("--output-dir", default=None)
     args = ap.parse_args()
 
     mc, tc = ModelConfig(), TrainConfig()
@@ -63,6 +64,8 @@ def main():
         tc.train_manifest = args.train_manifest
     if args.eval_manifest:
         tc.eval_manifest = args.eval_manifest
+    if args.output_dir:
+        tc.output_dir = args.output_dir
     mc.validate()
 
     c = estimate_counts(mc)

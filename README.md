@@ -63,18 +63,22 @@ systemctl --user stop llama-server   # или kill <pid>
 # 1. BPE 64k на ~1.2B символов (один раз, ~20 мин)
 .venv/bin/python -u tools/build_tokenizer.py --tokens 300000000 --out data/ru/bpe-64k.json
 
-# 2. корпус: 30B токенов train + 300M eval (~8 ч, ~66 ГБ на диске)
+# 2. корпус: цель 30B токенов (фактически ~17–20B: Habr/Wiki кончаются
+#    раньше бюджета) — ~3–4 ч, ~35–40 ГБ на диске
 .venv/bin/python -u tools/build_corpus.py --tokens 30000000000 \
     --tokenizer data/ru/bpe-64k.json --out-prefix data/ru/train
 
-# 3. обучение (610k шагов × 16k токенов ≈ 10B токенов, ~2.5–3.5 недели на 4070)
+# 3. тест на реальном корпусе: 250 шагов (~12 мин), отдельная папка
+.venv/bin/python -u train.py --steps 250 --output-dir runs/test-250
+
+# 4. полный прогон (610k шагов × 16k токенов ≈ 10B токенов, ~2.5–3.5 недели)
 .venv/bin/python -u train.py
 
 # продолжить после обрыва
 .venv/bin/python -u train.py --resume
 ```
 
-Оценка времени: 30B токенов ≈ 80–100k шагов; при ~4.5–6k tok/s это 2–3 месяца —
+Оценка времени: 30B токенов ≈ 1.9M шагов; при ~5–6k tok/s это ~2 месяца —
 для 4070 реалистичный полный ран **10B токенов** (~2.5–3.5 недели). Корпус
 больше корпуса не вредит, но дообучить всегда успеем.
 

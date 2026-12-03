@@ -11,7 +11,7 @@
 import os
 
 # снижает фрагментацию и пик VRAM при int8-состояниях (важно на 16 ГБ)
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
 import sys
 import time
