@@ -48,9 +48,13 @@ def save_ckpt(model: QwenMoE, opt: Int8AdamW, ema: EMA | None, tc: TrainConfig,
         json.dumps({"model": asdict(model.cfg), "train": asdict(tc)},
                    ensure_ascii=False, indent=2)
     )
-    # ротация
-    ckpts = sorted(p for p in Path(tc.output_dir).iterdir()
-                   if p.is_dir() and p.name.startswith("step-"))
+    # ротация: сортируем ЧИСЛЕННО. Лексикографический порядок ломается на
+    # шагах >= 10000 ("step-12000" < "step-4000") и мог удалить свежий чекпоинт.
+    ckpts = sorted(
+        (p for p in Path(tc.output_dir).iterdir()
+         if p.is_dir() and p.name.startswith("step-")),
+        key=lambda p: int(p.name.split("-")[1]),
+    )
     for old in ckpts[:-tc.keep_last]:
         shutil_rmtree(old)
     return d

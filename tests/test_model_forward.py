@@ -91,6 +91,24 @@ def main():
     print(f"int8 vs exact: {losses[-1]:.4f} / {losses2[-1]:.4f} (rel diff {rel:.1%})")
     assert rel < 0.3, "int8 AdamW слишком далеко от fp32 — квантование сломано"
 
+    # --resume: загрузка состояния не должна менять dtype int8/fp32 и шаг
+    sd = opt.state_dict()
+    model3 = QwenMoE(cfg)
+    opt3 = Int8AdamW(model3.trainable_groups(0.1), lr=3e-3, betas=(0.9, 0.95))
+    opt3.load_state_dict(sd)
+    p3 = next(p for p in opt3.param_groups[0]["params"] if p in opt3.state)
+    s3 = opt3.state[p3]
+    assert s3["m_q"].dtype == torch.int8, "m_q после resume не int8"
+    assert s3["l_q"].dtype == torch.int8, "l_q после resume не int8"
+    assert s3["m_s"].dtype == torch.float32, "m_s после resume не fp32"
+    assert s3["l_s"].dtype == torch.float32, "l_s после resume не fp32"
+    assert s3["step"] == 30, f"шаг Adam после resume = {s3['step']}, ожидали 30"
+    out3 = model3(ids, labels=ids)
+    opt3.zero_grad(set_to_none=True)
+    out3["loss"].backward()
+    opt3.step()
+    print("OK: resume оптимизатора сохраняет dtype int8/fp32 и шаг")
+
     # балансировка MoE: обновление bias не должно ломать forward
     loads = [out["aux"]["load"]]
     model.update_moe_balance(loads)

@@ -230,12 +230,15 @@ class MoEBlock(nn.Module):
     def update_balance(self, load: Tensor) -> None:
         """Контроллер разгрузки DeepSeek-V3: сдвиг bias к недозагруженным экспертам."""
         r = self.cfg.balance_update_rate
-        mean = load.mean()
+        # считаем в fp32: шаг 0.001 теряется в bf16 при значениях ~0.5
+        b = self.router_bias.float()
+        mean = load.float().mean()
         delta = torch.where(load > mean, -torch.ones_like(load), torch.ones_like(load))
-        self.router_bias += r * delta
+        b = b + r * delta
         # центрируем: абсолютный сдвиг не влияет на top-k, но без этого bias
-        # копит дрейф и в bf16 теряет разрешение (а в пределе фиксирует top-k).
-        self.router_bias -= self.router_bias.mean()
+        # копит дрейф и теряет разрешение (а в пределе фиксирует top-k).
+        b = b - b.mean()
+        self.router_bias = b  # буфер остаётся fp32 до первого обновления
 
     def forward(self, x: Tensor) -> tuple[Tensor, dict]:
         cfg = self.cfg

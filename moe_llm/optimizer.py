@@ -81,6 +81,24 @@ class Int8AdamW(Optimizer):
         return loss
 
     # ------------------------------------------------------------------
+    @torch.no_grad()
+    def load_state_dict(self, state_dict):
+        """Восстанавливает int8/fp32-состояния без приведения к dtype параметра.
+
+        Штатный Optimizer.load_state_dict приводит тензоры состояния к dtype
+        параметра: m_q/l_q (int8) -> float32, m_s/l_s (fp32) -> bf16. Это
+        раздувает память вчетверо и теряет точность масштабов. Поэтому после
+        штатной загрузки возвращаем исходные тензоры из state_dict.
+        """
+        super().load_state_dict(state_dict)
+        params = [p for group in self.param_groups for p in group["params"]]
+        for idx, saved in state_dict.get("state", {}).items():
+            p = params[int(idx)]
+            st = self.state[p]
+            for k, v in saved.items():
+                st[k] = v.to(p.device) if torch.is_tensor(v) else v
+
+    # ------------------------------------------------------------------
     @staticmethod
     def _adam_exact(p, st, b1, b2, lr, eps, wd, bc1, bc2) -> None:
         """Сверочный режим: fp32-состояния (ссылочная реализация)."""
