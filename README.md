@@ -6,6 +6,20 @@ GQA, ultra-sparse MoE (112 экспертов, 8 активных + 1 общий
 **Конфигурация:** 1.994B полных параметров / 0.399B активных (sparse ratio 5.0x).
 Проверка формул против реальных весов — `tests/test_param_count.py`.
 
+## Установка
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+
+# либо через uv:
+uv venv .venv && uv pip install -r requirements.txt
+```
+
+Нужен CUDA-билд `torch` (проверено на 2.9.1+cu128). Детали — в комментариях
+`requirements.txt`. `fla` нужен только для GPU; на CPU обучение идёт через
+torch-реализацию Gated DeltaNet.
+
 ## Тестовый прогон
 
 ```bash

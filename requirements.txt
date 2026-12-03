@@ -1,0 +1,34 @@
+# Зависимости moe-llm (проверено: Python 3.12, CUDA 12.8, RTX 4070 16 ГБ).
+#
+# Установка:
+#   python3 -m venv .venv
+#   . .venv/bin/activate
+#   pip install -r requirements.txt
+#
+# torch нужен с CUDA. Колесо с PyPI для Linux уже собрано с CUDA 12.8;
+# если нужна другая версия CUDA — ставьте с index-url, например:
+#   pip install torch==2.9.1 --index-url https://download.pytorch.org/whl/cu128
+
+# --- ядро вычислений ---
+torch==2.9.1
+numpy==2.5.5
+
+# --- чтение parquet-датасетов (FineWeb2-HQ rus / Habr / ruWiki) ---
+pyarrow==26.0.1
+
+# --- BPE-токенизатор ---
+tokenizers==0.23.3
+
+# --- Triton-ядро Gated DeltaNet (модуль fla) ---
+# На CPU не обязательно: moe_llm/gated_delta.py откатывается на torch-реализацию.
+# [cuda] подтягивает fla-core[cuda] и triton.
+flash-linear-attention[cuda]==0.6.1
+
+# triton обычно приходит вместе с torch; фиксируем совместимую версию.
+# На не-Linux платформах строку можно убрать (torch поставит свою).
+triton==3.5.1
+
+# --- для запуска тестов (обычные скрипты, pytest не требуется) ---
+# .venv/bin/python tests/test_gated_delta.py
+# .venv/bin/python tests/test_param_count.py
+# .venv/bin/python tests/test_model_forward.py
