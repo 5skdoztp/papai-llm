@@ -12,6 +12,7 @@ data/*.bin
 data/*.meta.json
 data/**/*.bin
 data/**/*.meta.json
+data/**/bpe-*.json
 *.safetensors
 *.pt
 *.gguf
