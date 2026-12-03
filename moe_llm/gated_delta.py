@@ -95,8 +95,10 @@ def chunk_gated_delta_torch(q, k, v, alpha_log, beta, scale=None, chunk=64):
         q_c, k_c, v_c = q[:, :, c], k[:, :, c], v[:, :, c]
         g_c, b_c = g[:, :, c], beta[:, :, c]
 
-        # ratio[i,l] = exp(g_i - g_l) ≤ 1 (g убывает по индексу)
-        ratio = torch.exp(g_c.unsqueeze(-1) - g_c.unsqueeze(-2))  # (B,H,C,C)
+        # ratio[i,l] = exp(g_i - g_l) ≤ 1 (g убывает); верхний треугольник обнулён
+        # ДО exp: иначе exp(+большое)=inf и в backward даёт 0*inf=NaN
+        ex = (g_c.unsqueeze(-1) - g_c.unsqueeze(-2)).tril()
+        ratio = torch.exp(ex)                                # (B,H,C,C)
         # A = I + diag(β) ⊙ tril( ratio ⊙ K K^T, -1 )
         kk = k_c @ k_c.transpose(-1, -2)
         A = b_c.unsqueeze(-1) * (kk * ratio).tril(-1) + eye

@@ -48,6 +48,23 @@ def main():
         print(f"{status} B={B} H={H} T={T} K={K} V={V} chunk={chunk:3d} "
               f"max_err={err:.2e} ref_scale={scale:.2f}")
 
+        # backward: конечность + совпадение с автоградом эталона (float64).
+        # На сильном decay здесь ловился 0*inf=NaN при большом чанке.
+        base = ref_inputs(B, H, T, K, V, seed=chunk, decay=3.0)
+        a_ref = tuple(t.clone().requires_grad_(True) for t in base)
+        a_chk = tuple(t.clone().requires_grad_(True) for t in base)
+        gated_delta_naive(*a_ref).sum().backward()
+        chunk_gated_delta_torch(*a_chk, chunk=chunk).sum().backward()
+        gerr = max(
+            (t_chk.grad - t_ref.grad).abs().max().item()
+            / max(t_ref.grad.abs().max().item(), 1e-30)
+            for t_chk, t_ref in zip(a_chk, a_ref)
+        )
+        finite = all(torch.isfinite(t.grad).all() for t in a_chk)
+        if not finite or gerr != gerr or gerr > 1e-6:  # gerr != gerr ⇔ NaN
+            ok = False
+            print(f"FAIL backward finite={finite} rel_err={gerr:.2e} chunk={chunk}")
+
     # torch-путь против Triton-ядра fla (только на GPU; bf16 -> грубее допуск)
     if torch.cuda.is_available():
         try:
