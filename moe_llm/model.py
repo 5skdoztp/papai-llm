@@ -455,7 +455,7 @@ class QwenMoE(nn.Module):
             "loss": loss,
             # чистый CE без aux/MTP — для perplexity и честного eval
             "ce": loss,
-            "aux": {"load": loads[-1], "loads": loads,
+            "aux": {"load": loads[-1], "loads": loads, "drops": drops,
                     "drop": torch.stack(drops).mean()},
         }
 
