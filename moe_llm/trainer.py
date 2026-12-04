@@ -206,6 +206,9 @@ class Trainer:
         self.opt.step()
         if self.ema is not None and self.step % tc.ema_update_every == 0:
             self.ema.update(self.model)
+        # освобождаем ~4 ГиБ градиентов сразу после шага, а не на следующем:
+        # иначе они висят во время eval и могут привести к OOM на 16 ГБ
+        self.opt.zero_grad(set_to_none=True)
         return {
             "loss": total_loss,
             "loads": [loads[i] for i in range(loads.shape[0])],
