@@ -127,7 +127,14 @@ class Trainer:
         self.mc, self.tc = mc, tc
         self.device = torch.device(device)
         torch.manual_seed(tc.seed)
-        self.dtype = torch.bfloat16 if tc.dtype == "bfloat16" else torch.float16
+        _dtypes = {
+            "bfloat16": torch.bfloat16,
+            "float16": torch.float16,
+            "float32": torch.float32,
+        }
+        if tc.dtype not in _dtypes:
+            raise ValueError(f"dtype должен быть одним из {sorted(_dtypes)}")
+        self.dtype = _dtypes[tc.dtype]
 
         self.model = QwenMoE(mc).to(self.device, self.dtype)
         self.model.router_bias_fp32()

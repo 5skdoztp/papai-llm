@@ -171,7 +171,7 @@ class TrainConfig:
     log_interval: int = 20
     eval_interval: int = 2000
     eval_batches: int = 20
-    save_interval: int = 4000
+    save_interval: int = 2000     # ~1.75 ч при 5.2k tok/s; совпадает с eval
     keep_last: int = 3
     output_dir: str = "runs/qwen38-moe-2b"
     block_size_cache_mb: int = 4096

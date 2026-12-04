@@ -105,6 +105,7 @@ rm runs/qwen38-moe-2b/STOP      # обязательно убрать перед
 .venv/bin/python tests/test_model_forward.py  # fwd/bwd, сходимость int8 vs fp32
 .venv/bin/python tests/test_inference.py      # логиты, причинность, генерация, EMA
 .venv/bin/python tests/test_checkpoints.py   # атомарное сохранение, ротация, resume
+.venv/bin/python tests/test_resume_e2e.py    # STOP + --resume + eval на крошечной модели
 ```
 
 ## Проверка инференса
