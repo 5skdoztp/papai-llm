@@ -48,13 +48,15 @@ def save_ckpt(model: QwenMoE, opt: Int8AdamW, ema: EMA | None, tc: TrainConfig,
         },
         tmp,
     )
-    os.replace(tmp, d / "model.pt")
+    # config пишем ДО model.pt: model.pt — маркер завершённого чекпоинта,
+    # и если процесс убьют между replace'ами, конфиг уже будет на месте
     cfg_tmp = d / "config.json.tmp"
     cfg_tmp.write_text(
         json.dumps({"model": asdict(model.cfg), "train": asdict(tc)},
                    ensure_ascii=False, indent=2)
     )
     os.replace(cfg_tmp, d / "config.json")
+    os.replace(tmp, d / "model.pt")
     # ротация: сортируем ЧИСЛЕННО. Лексикографический порядок ломается на
     # шагах >= 10000 ("step-12000" < "step-4000") и мог удалить свежий чекпоинт.
     ckpts = sorted(
@@ -76,14 +78,17 @@ def shutil_rmtree(path: Path) -> None:
 def load_ckpt(path: str, model: QwenMoE, opt: Int8AdamW | None, ema: EMA | None,
               rng: random.Random) -> int:
     state = torch.load(path, map_location="cpu", weights_only=False)
-    # strict=True был бы идеален, но старые чекпоинты могут не иметь буферов
-    # (router_bias); поэтому сообщаем о расхождениях явно, а не молча
     res = model.load_state_dict(state["model"], strict=False)
     model.router_bias_fp32()
-    if res.missing_keys:
-        print(f"внимание: в чекпоинте нет ключей: {res.missing_keys[:5]}")
-    if res.unexpected_keys:
-        print(f"внимание: лишние ключи в чекпоинте: {res.unexpected_keys[:5]}")
+    # router_bias — persistent-буфер, появившийся позже; его отсутствие в
+    # старом чекпоинте допустимо (начнём с нулей). Всё остальное — признак
+    # несовпадения конфигурации модели: тихо оставить случайные веса нельзя.
+    missing = [k for k in res.missing_keys if not k.endswith("router_bias")]
+    if missing or res.unexpected_keys:
+        raise RuntimeError(
+            f"чекпоинт {path} не совпадает с моделью: "
+            f"нет ключей {missing[:5]}, лишние {list(res.unexpected_keys)[:5]}"
+        )
     if opt is not None and state.get("optimizer"):
         try:
             opt.load_state_dict(state["optimizer"])
@@ -214,7 +219,8 @@ class Trainer:
             y = torch.from_numpy(y).unsqueeze(0).to(self.device)
             with torch.autocast(self.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
                 out = self.model(x, labels=y, use_mtp=False)
-            losses.append(out["loss"].item())
+            # чистый CE без aux/MTP: eval не должен зависеть от router_aux_loss_coef
+            losses.append(out["ce"].item())
         return sum(losses) / len(losses)
 
     def balance_update(self, loads: list[torch.Tensor]) -> None:

@@ -84,6 +84,10 @@ def main():
             print(f"resumed from {ck} (step {step})")
         else:
             print("чекпоинтов не найдено — начинаем с нуля")
+        stop = Path(tc.output_dir) / "STOP"
+        if stop.exists():
+            print(f"внимание: найден {stop} — после первого шага обучение "
+                  f"остановится; удалите файл, чтобы продолжить")
 
     try:
         tr.fit()

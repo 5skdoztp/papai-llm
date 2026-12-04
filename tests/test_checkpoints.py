@@ -85,6 +85,31 @@ def main():
         assert rng2.getstate() == rng.getstate(), "RNG не восстановлен"
         print("OK: load_ckpt (веса, step, RNG)")
 
+        # несовпадение конфигурации не должно «тихо» оставить случайные веса
+        bad = torch.load(td / "step-10" / "model.pt", map_location="cpu",
+                         weights_only=False)
+        victim = next(k for k in bad["model"] if not k.endswith("router_bias"))
+        del bad["model"][victim]
+        torch.save(bad, td / "bad.pt")
+        try:
+            load_ckpt(str(td / "bad.pt"), model2, opt2, ema2, rng2)
+        except RuntimeError as e:
+            assert "не совпадает" in str(e), e
+        else:
+            raise AssertionError("load_ckpt не заметил отсутствующий ключ")
+        print("OK: load_ckpt падает при несовпадении конфигурации")
+
+        # отсутствие router_bias допустимо (чекпоинты до его появления)
+        old = torch.load(td / "step-10" / "model.pt", map_location="cpu",
+                         weights_only=False)
+        rb_keys = [k for k in old["model"] if k.endswith("router_bias")]
+        assert rb_keys
+        for k in rb_keys:
+            del old["model"][k]
+        torch.save(old, td / "old.pt")
+        load_ckpt(str(td / "old.pt"), model2, opt2, ema2, rng2)
+        print("OK: чекпоинт без router_bias грузится")
+
     print("ALL OK: чекпоинты")
 
 

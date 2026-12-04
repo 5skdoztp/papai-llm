@@ -68,6 +68,36 @@ def main():
     assert torch.isfinite(o_bf).all()
     print("OK: bf16 forward без autocast")
 
+    # capacity-дроп — только на тренировке. Делаем роутер вырожденным (все
+    # токены идут в первых k экспертов), тогда в train-режиме дроп большой,
+    # а в eval-режиме его быть не должно.
+    mcap = QwenMoE(cfg)
+    for mod in mcap.modules():
+        if hasattr(mod, "router"):
+            mod.router.weight.data.zero_()
+    assert cfg.moe_capacity_factor > 0
+    mcap.train()
+    with torch.no_grad():
+        tr_out = mcap(ids, labels=ids, use_mtp=False)
+    mcap.eval()
+    with torch.no_grad():
+        ev_out = mcap(ids, labels=ids, use_mtp=False)
+    drop_tr = float(tr_out["aux"]["drop"])
+    drop_ev = float(ev_out["aux"]["drop"])
+    assert drop_tr > 0.3, f"в train-режиме нет capacity-дропа: {drop_tr}"
+    assert drop_ev == 0.0, f"в eval-режиме остался дроп: {drop_ev}"
+    # eval должен совпадать с dropless-расчётом и отдавать чистый CE
+    cfg.moe_capacity_factor = 0
+    try:
+        mcap.train()
+        with torch.no_grad():
+            nodrop = mcap(ids, labels=ids, use_mtp=False)
+    finally:
+        cfg.moe_capacity_factor = 2.0
+    assert torch.allclose(ev_out["ce"], nodrop["ce"], rtol=1e-5, atol=1e-6)
+    assert ev_out["loss"] >= ev_out["ce"], "aux-loss не добавлен к loss"
+    print(f"OK: capacity-дроп только в train (train {drop_tr:.0%}, eval {drop_ev:.0%})")
+
     # причинность без capacity-дропа
     old_cap = cfg.moe_capacity_factor
     cfg.moe_capacity_factor = 0
@@ -145,7 +175,25 @@ def main():
         )
         out_ema = m_ema(ids, use_mtp=False)["logits"]
         assert torch.isfinite(out_ema).all()
-    print("OK: load_model (raw + EMA, config.json)")
+
+        # несовпадение конфигурации не должно молча давать случайные веса
+        bad = dict(raw)
+        victim = next(k for k in bad if not k.endswith("router_bias"))
+        bad = {k: v for k, v in bad.items() if k != victim}
+        torch.save({"step": 42, "model": bad, "ema": None}, td / "bad.pt")
+        try:
+            load_model(td / "bad.pt", device="cpu", dtype="float32")
+        except RuntimeError as e:
+            assert "не совпадает" in str(e), e
+        else:
+            raise AssertionError("load_model не заметил отсутствующий ключ")
+
+        # старый чекпоинт без router_bias — допустим
+        old = {k: v for k, v in raw.items() if not k.endswith("router_bias")}
+        torch.save({"step": 42, "model": old, "ema": None}, td / "old.pt")
+        m_old, _, _ = load_model(td / "old.pt", device="cpu", dtype="float32")
+        assert torch.isfinite(m_old(ids, use_mtp=False)["logits"]).all()
+    print("OK: load_model (raw + EMA, config.json, проверка ключей)")
 
     print("ALL OK: инференс")
 

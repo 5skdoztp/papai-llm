@@ -77,6 +77,14 @@ def load_model(ckpt: str | Path | None = None, device: str = "cuda",
 
     model = QwenMoE(cfg)
     res = model.load_state_dict(state["model"], strict=False)
+    # отсутствие router_bias допустимо (старые чекпоинты), всё остальное —
+    # несовпадение конфигурации: молча работать со случайными весами нельзя
+    missing = [k for k in res.missing_keys if not k.endswith("router_bias")]
+    if missing or res.unexpected_keys:
+        raise RuntimeError(
+            f"чекпоинт {path} не совпадает с моделью: "
+            f"нет ключей {missing[:5]}, лишние {list(res.unexpected_keys)[:5]}"
+        )
 
     used_ema = False
     if use_ema and state.get("ema"):

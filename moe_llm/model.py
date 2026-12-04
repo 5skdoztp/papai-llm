@@ -282,9 +282,22 @@ class MoEBlock(nn.Module):
         # capacity factor: жёсткий предел слотов на эксперта. Без него при
         # перекосе роутера maxc растёт и паддинг (E*maxc, H) съедает всю VRAM
         # (ровно это случилось на smoke: load_ent 0.5 -> OOM).
+        #
+        # Только на тренировке: дроп части токенов — регуляризация/защита от
+        # OOM, но в eval и генерации он искажает ответ (токен теряет вклад
+        # экспертов, а результат зависит от длины контекста и соседних окон).
+        # Поэтому при model.eval() capacity не применяется — dropless-инференс.
         cap = maxc
-        if cfg.moe_capacity_factor > 0:
-            cap = max(1, int(cfg.moe_capacity_factor * n * k / cfg.num_experts))
+        if self.training:
+            if cfg.moe_capacity_factor > 0:
+                cap = max(1, int(cfg.moe_capacity_factor * n * k / cfg.num_experts))
+        elif maxc > 1:
+            # dropless-инференс, но с защитой от OOM: при коллапсе роутера
+            # maxc может дойти до n*k, и паддинг (E*maxc, H) выест VRAM.
+            # Ограничиваем буфер ~512 МиБ; в норме maxc сильно ниже предела,
+            # поэтому дропа нет и ответ не зависит от длины контекста.
+            budget = 512 * 2**20
+            cap = min(maxc, max(1, budget // (cfg.num_experts * H * x.element_size())))
         dropped = load.new_zeros(())
         if maxc > cap:
             starts0 = counts.cumsum(0) - counts
