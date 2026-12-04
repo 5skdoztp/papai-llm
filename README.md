@@ -76,7 +76,15 @@ systemctl --user stop llama-server   # или kill <pid>
 
 # продолжить после обрыва
 .venv/bin/python -u train.py --resume
+
+# мягкая остановка: сохраняет чекпоинт на текущем шаге и выходит
+touch runs/qwen38-moe-2b/STOP
+rm runs/qwen38-moe-2b/STOP      # обязательно убрать перед --resume
 ```
+
+Чекпоинты пишутся атомарно (`model.pt.tmp` → `os.replace`), поэтому kill
+во время сохранения не оставляет битый `model.pt`; `latest_ckpt` при этом
+берёт ближайший целый чекпоинт.
 
 Оценка времени: 30B токенов ≈ 1.9M шагов; при ~5–6k tok/s это ~2 месяца —
 для 4070 реалистичный полный ран **10B токенов** (~2.5–3.5 недели). Корпус
@@ -89,6 +97,7 @@ systemctl --user stop llama-server   # или kill <pid>
 .venv/bin/python tests/test_param_count.py    # формулы == реальные веса (meta)
 .venv/bin/python tests/test_model_forward.py  # fwd/bwd, сходимость int8 vs fp32
 .venv/bin/python tests/test_inference.py      # логиты, причинность, генерация, EMA
+.venv/bin/python tests/test_checkpoints.py   # атомарное сохранение, ротация, resume
 ```
 
 ## Проверка инференса

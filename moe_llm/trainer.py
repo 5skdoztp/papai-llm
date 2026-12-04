@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import os
 import random
 import time
 from dataclasses import asdict
@@ -33,6 +34,9 @@ def save_ckpt(model: QwenMoE, opt: Int8AdamW, ema: EMA | None, tc: TrainConfig,
               step: int, rng: random.Random, losses_hist: list[float]) -> Path:
     d = Path(tc.output_dir) / f"step-{step}"
     d.mkdir(parents=True, exist_ok=True)
+    # атомарная запись: при kill во время save не должно остаться битого
+    # model.pt — сначала .tmp, затем os.replace
+    tmp = d / "model.pt.tmp"
     torch.save(
         {
             "step": step,
@@ -42,12 +46,15 @@ def save_ckpt(model: QwenMoE, opt: Int8AdamW, ema: EMA | None, tc: TrainConfig,
             "rng_python": rng.getstate(),
             "losses": losses_hist[-2000:],
         },
-        d / "model.pt",
+        tmp,
     )
-    (d / "config.json").write_text(
+    os.replace(tmp, d / "model.pt")
+    cfg_tmp = d / "config.json.tmp"
+    cfg_tmp.write_text(
         json.dumps({"model": asdict(model.cfg), "train": asdict(tc)},
                    ensure_ascii=False, indent=2)
     )
+    os.replace(cfg_tmp, d / "config.json")
     # ротация: сортируем ЧИСЛЕННО. Лексикографический порядок ломается на
     # шагах >= 10000 ("step-12000" < "step-4000") и мог удалить свежий чекпоинт.
     ckpts = sorted(
@@ -100,8 +107,13 @@ def latest_ckpt(output_dir: str) -> str | None:
                    key=lambda p: int(p.name.split("-")[1]))
     if not ckpts:
         return None
-    f = ckpts[-1] / "model.pt"
-    return str(f) if f.exists() else None
+    # новый чекпоинт мог быть прерван на этапе сохранения (папка есть,
+    # model.pt нет) — берём ближайший целый, а не возвращаем None
+    for d in reversed(ckpts):
+        f = d / "model.pt"
+        if f.exists():
+            return str(f)
+    return None
 
 
 # ---------- обучение ----------
@@ -213,6 +225,8 @@ class Trainer:
     def fit(self) -> None:
         tc = self.tc
         t0 = time.time()
+        self.run_steps = 0  # для честного tok/s после resume
+        stop_path = Path(tc.output_dir) / "STOP"
         tok_per_step = (
             tc.seq_len * tc.micro_batch_seqs * tc.gradient_accumulation_steps
         )
@@ -222,12 +236,13 @@ class Trainer:
                     self.step - 1, tc.max_steps, tc.warmup_steps, tc.lr, tc.min_lr
                 )
             stats = self.train_step()
+            self.run_steps += 1
             self.losses_hist.append(stats["loss"])
             self.balance_update(stats["loads"])
 
             if self.step % tc.log_interval == 0:
                 dt = time.time() - t0
-                tps = self.step * tok_per_step / dt if dt > 0 else 0
+                tps = self.run_steps * tok_per_step / dt if dt > 0 else 0
                 ent = sum(_load_entropy(l) for l in stats["loads"]) / len(stats["loads"])
                 lr = self.opt.param_groups[0]["lr"]
                 print(
@@ -238,10 +253,15 @@ class Trainer:
                 )
             if self.eval_ds is not None and self.step % tc.eval_interval == 0:
                 print(f"  eval loss {self.evaluate():.4f}", flush=True)
-            if self.step % tc.save_interval == 0:
+            # graceful stop: `touch runs/.../STOP` — сохраняемся и выходим
+            need_stop = stop_path.exists()
+            if self.step % tc.save_interval == 0 or need_stop:
                 p = save_ckpt(self.model, self.opt, self.ema, self.tc,
                               self.step, self.rng, self.losses_hist)
                 print(f"  чекпоинт -> {p}", flush=True)
+            if need_stop:
+                print("STOP-файл найден: сохранился и выхожу", flush=True)
+                break
 
     def close(self):
         del self.train_ds
