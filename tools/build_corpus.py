@@ -30,8 +30,10 @@ def main():
     n_train = args.tokens - n_eval
     print(f"train {n_train/1e6:.0f}M, eval {n_eval/1e6:.0f}M токенов")
     tokenize_corpus(tok, DEFAULT_SOURCES, args.out_prefix, n_train, seed=args.seed)
-    # eval из той же смеси, другой seed (пересечение источников допустимо:
-    # фильтр/сэмплинг разные, это held-out только по выбору окон)
+    # ВАЖНО: это НЕ held-out по документам. Источники читаются с начала, а seed
+    # влияет только на порядок интерливинга, поэтому eval-документы входят в train.
+    # Для честного eval используйте tools/build_heldout_eval.py: он берёт
+    # неиспользованные файлы FineWeb2 после отсечки train.
     tokenize_corpus(tok, DEFAULT_SOURCES, args.out_prefix + "_eval", n_eval,
                     seed=args.seed + 1)
 

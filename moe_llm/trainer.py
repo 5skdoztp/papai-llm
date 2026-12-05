@@ -185,6 +185,9 @@ class Trainer:
         self.model.train()
         self.opt.zero_grad(set_to_none=True)
         total_loss = 0.0
+        total_ce = 0.0
+        total_aux = 0.0
+        total_mtp = 0.0
         loads = None
         drop = 0.0
         for _ in range(tc.gradient_accumulation_steps):
@@ -192,27 +195,42 @@ class Trainer:
             with torch.autocast(self.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
                 out = self.model(x, labels=y)
             loss = out["loss"]
+            # компоненты для диагностики спайков: чистый CE, вклад aux
+            # (out["loss"] = CE + coef*mean(aux_losses)) и вклад MTP
+            ce = float(out["ce"].detach())
+            aux = float(out["loss"].detach()) - ce
+            mtp = 0.0
             for name, l in out.get("mtp_losses", {}).items():
+                mtp += self.mc.mtp_loss_weight * float(l.detach())
                 loss = loss + self.mc.mtp_loss_weight * l
             loss = loss / tc.gradient_accumulation_steps
             loss.backward()
             total_loss += loss.item()
+            total_ce += ce
+            total_aux += aux
+            total_mtp += mtp
             drop += float(out["aux"]["drop"])
             # усредняем загрузку экспертов по шагам накопления (по каждому слою)
             step_loads = torch.stack(out["aux"]["loads"]).detach()  # (L, E)
             loads = step_loads if loads is None else loads + step_loads
         loads = loads / tc.gradient_accumulation_steps
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), tc.grad_clip)
+        # норма ДО клипа: если она заметно > grad_clip, клип режет почти каждый шаг
+        grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), tc.grad_clip)
         self.opt.step()
         if self.ema is not None and self.step % tc.ema_update_every == 0:
             self.ema.update(self.model)
         # освобождаем ~4 ГиБ градиентов сразу после шага, а не на следующем:
         # иначе они висят во время eval и могут привести к OOM на 16 ГБ
         self.opt.zero_grad(set_to_none=True)
+        ga = tc.gradient_accumulation_steps
         return {
             "loss": total_loss,
+            "ce": total_ce / ga,
+            "aux": total_aux / ga,
+            "mtp": total_mtp / ga,
+            "grad_norm": float(grad_norm),
             "loads": [loads[i] for i in range(loads.shape[0])],
-            "drop": drop / tc.gradient_accumulation_steps,
+            "drop": drop / ga,
         }
 
     # ---- eval ----
@@ -264,7 +282,9 @@ class Trainer:
                 print(
                     f"step {self.step:>7}/{tc.max_steps}  loss {stats['loss']:.4f}  "
                     f"lr {lr:.2e}  tok/s {tps/1000:.1f}k  load_ent {ent:.3f}  "
-                    f"drop {stats['drop']*100:.1f}%",
+                    f"drop {stats['drop']*100:.1f}%  "
+                    f"ce {stats['ce']:.4f}  aux {stats['aux']:.4f}  "
+                    f"mtp {stats['mtp']:.4f}  gn {stats['grad_norm']:.2f}",
                     flush=True,
                 )
             if self.eval_ds is not None and self.step % tc.eval_interval == 0:

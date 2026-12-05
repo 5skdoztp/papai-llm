@@ -135,7 +135,9 @@ class TrainConfig:
     # данные: готовые uint16-бинарники из tools/build_corpus.py
     # (имя "manifest" историческое — это не JSON, а путь к .bin)
     train_manifest: str = "data/ru/train.bin"
-    eval_manifest: str = "data/ru/train_eval.bin"
+    # train_eval.bin собран из того же начала потоков, что и train.bin,
+    # поэтому он НЕ held-out. heldout_fw2.bin — файлы FineWeb2 после отсечки train.
+    eval_manifest: str = "data/ru/heldout_fw2.bin"
 
     # размеры батча (в токенах): seq_len * accum = токенов на шаг оптимизатора
     # 16k токенов/шаг — компромисс между качеством и памятью на 16 ГБ

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Loss/perplexity чекпоинта на тексте или eval-бинарнике.
 
-    # на eval-корпусе (uint16 .bin из tools/build_corpus.py)
-    .venv/bin/python tools/perplexity.py --eval-bin data/ru/train_eval.bin
+    # на clean held-out (uint16 .bin из tools/build_heldout_eval.py)
+    .venv/bin/python tools/perplexity.py --eval-bin data/ru/heldout_fw2.bin
 
     # на своём тексте
     .venv/bin/python tools/perplexity.py --text-file README.md --limit-tokens 200000
