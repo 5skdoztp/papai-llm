@@ -15,6 +15,7 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint
 
 from .config import ModelConfig
 from .gated_delta import chunk_gated_delta
@@ -373,6 +374,43 @@ class MTPHead(nn.Module):
         return self.norm(out), aux
 
 
+_CE_CHUNK = 512
+
+
+def _ce_chunk(hidden: Tensor, weight: Tensor, labels: Tensor,
+              ignore_index: int) -> Tensor:
+    return F.cross_entropy(hidden @ weight.t(), labels,
+                           ignore_index=ignore_index, reduction="sum")
+
+
+def chunked_cross_entropy(hidden: Tensor, weight: Tensor, labels: Tensor,
+                          ignore_index: int = -100,
+                          chunk: int = _CE_CHUNK) -> Tensor:
+    """Средний CE по словарю без материализации полного (T, vocab).
+
+    Логиты считаются чанками по токенам, и весь logits+CE для чанка завёрнут
+    в checkpoint: для backward он пересчитывается, а не хранится. Пиковая
+    память ~ chunk*vocab вместо T*vocab (V=65536, T=4096: ~64 МиБ вместо
+    512 МиБ на голову). Средний CE совпадает с F.cross_entropy(reduction="mean").
+    """
+    H = hidden.shape[-1]
+    h = hidden.reshape(-1, H)
+    y = labels.reshape(-1)
+    total = torch.zeros((), device=h.device, dtype=torch.float32)
+    use_ckpt = torch.is_grad_enabled()
+    for s in range(0, h.shape[0], chunk):
+        hc = h[s:s + chunk]
+        yc = y[s:s + chunk]
+        if use_ckpt:
+            l = checkpoint(_ce_chunk, hc, weight, yc, ignore_index,
+                           use_reentrant=False)
+        else:
+            l = _ce_chunk(hc, weight, yc, ignore_index)
+        total = total + l.float()
+    denom = (y != ignore_index).sum().clamp_min(1).to(total.dtype)
+    return total / denom
+
+
 class QwenMoE(nn.Module):
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -436,17 +474,19 @@ class QwenMoE(nn.Module):
             drops.append(aux["dropped"])
             aux_losses.append(aux["aux_loss"])
         hidden_main = self.norm(x)
-        if labels is None and last_logits_only:
-            # инференс: нужен только последний токен — не считаем (T, V) зря
-            main_logits = self.lm_logits(hidden_main[:, -1:])
-        else:
-            main_logits = self.lm_logits(hidden_main)
+        head_weight = (
+            self.embed_tokens if cfg.tie_word_embeddings else self.lm_head
+        ).weight
         if labels is not None:
-            loss = F.cross_entropy(
-                main_logits.view(-1, cfg.vocab_size),
-                labels.reshape(-1), ignore_index=-100,
-            )
+            # тренировка/eval: CE чанками, полный (T, V) не материализуем
+            main_logits = None
+            loss = chunked_cross_entropy(hidden_main, head_weight, labels)
         else:
+            # инференс: при last_logits_only считаем только последний токен
+            if last_logits_only:
+                main_logits = self.lm_logits(hidden_main[:, -1:])
+            else:
+                main_logits = self.lm_logits(hidden_main)
             loss = None
         out = {
             # при инференсе (labels is None) отдаём логиты; на тренировке
@@ -469,9 +509,7 @@ class QwenMoE(nn.Module):
                 aux_losses.append(m_aux["aux_loss"])
                 shift2 = torch.roll(labels, shifts=-(i + 1), dims=1)
                 shift2[:, -(i + 1):] = -100
-                l = F.cross_entropy(self.lm_logits(h).view(-1, cfg.vocab_size),
-                                    shift2.reshape(-1), ignore_index=-100)
-                losses[f"mtp{i}"] = l
+                losses[f"mtp{i}"] = chunked_cross_entropy(h, head_weight, shift2)
         # aux-loss балансировки добавляем к основному лоссу: градиент получает
         # только роутер, и он сразу противодействует «схлопыванию» экспертов
         if loss is not None and aux_losses and cfg.router_aux_loss_coef > 0:

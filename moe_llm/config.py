@@ -140,22 +140,22 @@ class TrainConfig:
     eval_manifest: str = "data/ru/heldout_fw2.bin"
 
     # размеры батча (в токенах): seq_len * accum = токенов на шаг оптимизатора
-    # 16k токенов/шаг — компромисс между качеством и памятью на 16 ГБ
-    seq_len: int = 2048
+    # 64k токенов/шаг (seq 4096 x accum 16) — на пределе 16 ГБ
+    seq_len: int = 4096
     micro_batch_seqs: int = 1
-    gradient_accumulation_steps: int = 8
+    gradient_accumulation_steps: int = 16
 
     # оптимизация
     optimizer: str = "int8_adamw"
-    lr: float = 1.5e-3
-    min_lr: float = 1.5e-4
+    lr: float = 1.0e-3
+    min_lr: float = 1.0e-4
     weight_decay: float = 0.1
     betas: tuple[float, float] = (0.9, 0.95)
     eps: float = 1e-8
     grad_clip: float = 1.0
-    warmup_steps: int = 2000      # 32M токенов
-    # 16k токенов/шаг: 305k шагов = 5B, 610k = 10B токенов
-    max_steps: int = 610_000      # ~10B токенов
+    warmup_steps: int = 2000      # 131M токенов при 64k/шаг
+    # 64k токенов/шаг (4096 x 16): 152.5k шагов = 10B токенов
+    max_steps: int = 152_500      # ~10B токенов
     seed: int = 1234
 
     # смешанная точность / память
@@ -172,7 +172,7 @@ class TrainConfig:
     # журналирование и чекпоинты
     log_interval: int = 20
     eval_interval: int = 2000
-    eval_batches: int = 20
+    eval_batches: int = 100
     save_interval: int = 2000     # ~1.75 ч при 5.2k tok/s; совпадает с eval
     keep_last: int = 3
     output_dir: str = "runs/qwen38-moe-2b"
