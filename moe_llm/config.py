@@ -172,7 +172,7 @@ class TrainConfig:
 
     # журналирование и чекпоинты
     log_interval: int = 20
-    eval_interval: int = 2000
+    eval_interval: int = 1000
     eval_batches: int = 100
     save_interval: int = 1000     # ~3 ч при 64k/шаг и 6k tok/s
     keep_last: int = 3

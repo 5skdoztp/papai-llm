@@ -279,16 +279,30 @@ class Trainer:
                 tps = self.run_steps * tok_per_step / dt if dt > 0 else 0
                 ent = sum(_load_entropy(l) for l in stats["loads"]) / len(stats["loads"])
                 lr = self.opt.param_groups[0]["lr"]
+                mem = ""
+                if self.device.type == "cuda":
+                    mem = (
+                        f"  mem {torch.cuda.memory_allocated() / 2**30:.1f}/"
+                        f"{torch.cuda.memory_reserved() / 2**30:.1f}G"
+                    )
                 print(
                     f"step {self.step:>7}/{tc.max_steps}  loss {stats['loss']:.4f}  "
                     f"lr {lr:.2e}  tok/s {tps/1000:.1f}k  load_ent {ent:.3f}  "
                     f"drop {stats['drop']*100:.1f}%  "
                     f"ce {stats['ce']:.4f}  aux {stats['aux']:.4f}  "
-                    f"mtp {stats['mtp']:.4f}  gn {stats['grad_norm']:.2f}",
+                    f"mtp {stats['mtp']:.4f}  gn {stats['grad_norm']:.2f}{mem}",
                     flush=True,
                 )
             if self.eval_ds is not None and self.step % tc.eval_interval == 0:
-                print(f"  eval loss {self.evaluate():.4f}", flush=True)
+                ev = self.evaluate()
+                print(f"  eval loss {ev:.4f}", flush=True)
+                if self.device.type == "cuda":
+                    print(
+                        f"  mem@eval {torch.cuda.memory_allocated() / 2**30:.2f}/"
+                        f"{torch.cuda.memory_reserved() / 2**30:.2f}G "
+                        f"max_res {torch.cuda.max_memory_reserved() / 2**30:.2f}G",
+                        flush=True,
+                    )
             # graceful stop: `touch runs/.../STOP` — сохраняемся и выходим
             need_stop = stop_path.exists()
             if self.step % tc.save_interval == 0 or need_stop:
