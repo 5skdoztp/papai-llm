@@ -154,8 +154,9 @@ class TrainConfig:
     eps: float = 1e-8
     grad_clip: float = 1.0
     warmup_steps: int = 2000      # 131M токенов при 64k/шаг
-    # 64k токенов/шаг (4096 x 16): 152.5k шагов = 10B токенов
-    max_steps: int = 152_500      # ~10B токенов
+    # 64k токенов/шаг (4096 x 16): 180k шагов ≈ 10B суммарно
+    # (первые 54.5k шли по 32k, поэтому не 11.8B)
+    max_steps: int = 180_000      # ~10B токенов суммарно
     seed: int = 1234
 
     # смешанная точность / память
@@ -173,7 +174,7 @@ class TrainConfig:
     log_interval: int = 20
     eval_interval: int = 2000
     eval_batches: int = 100
-    save_interval: int = 2000     # ~1.75 ч при 5.2k tok/s; совпадает с eval
+    save_interval: int = 1000     # ~3 ч при 64k/шаг и 6k tok/s
     keep_last: int = 3
     output_dir: str = "runs/qwen38-moe-2b"
     block_size_cache_mb: int = 4096
