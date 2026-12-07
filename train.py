@@ -78,6 +78,13 @@ def main():
         f"seq {tc.seq_len}, accum {tc.gradient_accumulation_steps}, "
         f"global batch {tc.seq_len*tc.gradient_accumulation_steps} токенов/шаг"
     )
+    if tc.use_ema:
+        print(
+            f"EMA: decay {tc.ema_decay}, update_every {tc.ema_update_every}, "
+            f"горизонт ~{tc.ema_update_every / (1 - tc.ema_decay):.0f} шагов"
+        )
+    else:
+        print("EMA: выключена")
 
     tr = Trainer(mc, tc, device=args.device)
     if args.resume:
