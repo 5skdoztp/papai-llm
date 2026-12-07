@@ -1,0 +1,143 @@
+"""Адаптивный покомпонентный клип градиентов (AGC).
+
+Глобальный ``clip_grad_norm_`` масштабирует ВСЕ градиенты по одному выбросу:
+если один тензор/эксперт дал норму 600, остальные градиенты делятся на 600.
+Здесь каждый тензор (а для MoE — каждый эксперт) ограничивается отдельно:
+
+    ||g_i|| <= clip_factor * ||p_i||
+
+как в NFNets (Brock et al., 2021). 1D-параметры (нормы, bias, A_log) не
+трогаем: у них норма весов неинформативна. Для 3D-тензоров экспертов
+``(E, ffn, hidden)`` клип считается по каждому эксперту отдельно, чтобы
+выброс одного эксперта не давил градиенты остальных 111.
+
+Нормы считаются в fp32 чанками: без полной fp32-копии тензора (на 16 ГБ
+это важно — веса bf16, а лишняя fp32-копия embedding съела бы ~400 МиБ).
+"""
+
+from __future__ import annotations
+
+import torch
+from torch import Tensor
+
+_NORM_CHUNK = 1 << 22   # 4M элементов на fp32-чанк (~16 МиБ)
+_EXPERT_CHUNK = 8       # экспертов за раз (~12 МиБ fp32 на чанк)
+
+
+def _sum_sq(x: Tensor) -> Tensor:
+    """Сумма квадратов в fp32 чанками."""
+    v = x.detach().reshape(-1)
+    acc = torch.zeros((), device=v.device, dtype=torch.float32)
+    n = v.numel()
+    for i in range(0, n, _NORM_CHUNK):
+        acc = acc + v[i:i + _NORM_CHUNK].float().pow(2).sum()
+    return acc
+
+
+def _sum_sq_rows(x: Tensor, rows: int) -> Tensor:
+    """(rows, ...) -> (rows,) сумм квадратов, чанками по строкам."""
+    v = x.detach().reshape(rows, -1)
+    out = torch.empty(rows, device=v.device, dtype=torch.float32)
+    for i in range(0, rows, _EXPERT_CHUNK):
+        out[i:i + _EXPERT_CHUNK] = (
+            v[i:i + _EXPERT_CHUNK].float().pow(2).sum(dim=1)
+        )
+    return out
+
+
+@torch.no_grad()
+def adaptive_clip_grad_(named_parameters, clip_factor: float = 0.01,
+                        eps: float = 1e-3, expert_dim0: int | None = None,
+                        backstop: float = 0.0, top_k: int = 3) -> dict:
+    """Клип по каждому тензору/эксперту. Возвращает статистику для лога.
+
+    Args:
+        named_parameters: итератор ``(name, Parameter)``.
+        clip_factor: lambda из AGC; клип срабатывает при ``||g|| > lambda*||p||``.
+        eps: защита от деления на ноль для тензоров с нулевой нормой.
+        expert_dim0: размер измерения экспертов; если задан, 3D-градиенты с
+            ``shape[0] == expert_dim0`` клипаются по каждому эксперту отдельно.
+        backstop: если > 0, после AGC дополнительно глобально клипает суммарную
+            норму до этого значения (страховка). 0 — выключено.
+        top_k: сколько тензоров вернуть в ``top`` для диагностики спайков.
+
+    Returns:
+        dict с ``global_norm`` (до клипа), ``clipped`` (сколько тензоров/экспертов
+        зажато), ``total``, ``max_ratio``, ``max_name``, ``top`` и ``backstop``.
+    """
+    total_sq: Tensor | None = None
+    clipped_t: Tensor | None = None
+    total = 0
+    entries: list[tuple[str, Tensor, Tensor]] = []  # name, ratio, grad_norm
+
+    for name, p in named_parameters:
+        g = p.grad
+        if g is None:
+            continue
+        total += 1
+        gsq = _sum_sq(g)
+        total_sq = gsq if total_sq is None else total_sq + gsq
+
+        # AGC не применяем к 1D (bias/norm/A_log): ||p|| там не показательна.
+        if p.dim() < 2:
+            continue
+
+        is_expert = (
+            expert_dim0 is not None
+            and g.dim() == 3
+            and g.shape[0] == expert_dim0
+        )
+        if is_expert:
+            n_exp = g.shape[0]
+            pn = _sum_sq_rows(p, n_exp).sqrt()
+            gn = _sum_sq_rows(g, n_exp).sqrt()
+            ratio = gn / (pn + eps)
+            scale = (clip_factor * pn / (gn + eps)).clamp(max=1.0)
+            g.mul_(scale.reshape(n_exp, *([1] * (g.dim() - 1))))
+            c = (scale < 1).sum()
+            idx = int(ratio.argmax().item())
+            entries.append((f"{name}[{idx}]", ratio[idx], gn[idx]))
+        else:
+            pn = _sum_sq(p).sqrt()
+            gn = gsq.sqrt()
+            ratio = gn / (pn + eps)
+            scale = (clip_factor * pn / (gn + eps)).clamp(max=1.0)
+            g.mul_(scale)
+            c = (scale < 1).to(torch.int64)
+            entries.append((name, ratio, gn))
+
+        clipped_t = c if clipped_t is None else clipped_t + c
+
+    gnorm = float(total_sq.sqrt().item()) if total_sq is not None else 0.0
+    clipped = int(clipped_t.item()) if clipped_t is not None else 0
+
+    top: list[tuple[str, float, float]] = []
+    max_ratio = 0.0
+    max_name = ""
+    if entries:
+        r = torch.stack([e[1].float() for e in entries])
+        max_ratio = float(r.max().item())
+        max_name = entries[int(r.argmax().item())][0]
+        k = min(top_k, len(entries))
+        idxs = torch.topk(r, k).indices.tolist()
+        top = [
+            (entries[i][0], float(entries[i][1].item()), float(entries[i][2].item()))
+            for i in idxs
+        ]
+
+    backstop_scale = 0.0
+    if backstop and backstop > 0 and gnorm > backstop:
+        backstop_scale = backstop / (gnorm + 1e-12)
+        for _, p in named_parameters:
+            if p.grad is not None:
+                p.grad.mul_(backstop_scale)
+
+    return {
+        "global_norm": gnorm,
+        "clipped": clipped,
+        "total": total,
+        "max_ratio": max_ratio,
+        "max_name": max_name,
+        "top": top,
+        "backstop": backstop_scale,
+    }

@@ -1,0 +1,123 @@
+"""Тесты адаптивного покомпонентного клипа (AGC)."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import torch
+from torch import nn
+
+from moe_llm.clipping import adaptive_clip_grad_
+
+
+def test_no_clip_when_below_factor():
+    torch.manual_seed(0)
+    p = nn.Parameter(torch.randn(8, 8))
+    p.grad = torch.randn(8, 8) * 1e-3
+    g0 = p.grad.clone()
+    st = adaptive_clip_grad_([("w", p)], clip_factor=0.01, eps=0.0)
+    assert st["clipped"] == 0, st
+    assert torch.equal(p.grad, g0), "градиент не должен меняться"
+    assert abs(st["global_norm"] - g0.norm().item()) < 1e-5, st
+
+
+def test_2d_clip_preserves_direction():
+    torch.manual_seed(0)
+    p = nn.Parameter(torch.randn(8, 8))
+    g = torch.randn(8, 8) * 100
+    p.grad = g.clone()
+    pn, gn = p.detach().norm().item(), g.norm().item()
+    st = adaptive_clip_grad_([("w", p)], clip_factor=0.01, eps=0.0)
+    assert st["clipped"] == 1, st
+    assert abs(p.grad.norm().item() - 0.01 * pn) < 1e-5, p.grad.norm().item()
+    cos = torch.nn.functional.cosine_similarity(
+        p.grad.reshape(1, -1), g.reshape(1, -1)
+    ).item()
+    assert abs(cos - 1.0) < 1e-5, cos
+
+
+def test_1d_is_skipped():
+    torch.manual_seed(0)
+    b = nn.Parameter(torch.randn(16))
+    b.grad = torch.randn(16) * 1000
+    g0 = b.grad.clone()
+    st = adaptive_clip_grad_([("bias", b)], clip_factor=0.01, eps=0.0)
+    assert st["clipped"] == 0, st
+    assert torch.equal(b.grad, g0), "1D-градиент не должен клипаться"
+
+
+def test_per_expert_clips_only_spiking_expert():
+    torch.manual_seed(0)
+    E, F, H = 4, 3, 3
+    p = nn.Parameter(torch.randn(E, F, H))
+    g = torch.randn(E, F, H) * 1e-4
+    g[2] = torch.randn(F, H) * 1000.0
+    p.grad = g.clone()
+    pn = p.detach().reshape(E, -1).norm(dim=1)
+    st = adaptive_clip_grad_([("experts", p)], clip_factor=0.01,
+                             eps=0.0, expert_dim0=E)
+    assert st["clipped"] == 1, st
+    gn_after = p.grad.reshape(E, -1).norm(dim=1)
+    assert abs(gn_after[2].item() - 0.01 * pn[2].item()) < 1e-4, gn_after
+    for i in (0, 1, 3):
+        assert torch.equal(p.grad[i], g[i]), f"эксперт {i} не должен меняться"
+
+
+def test_per_expert_bf16_matches_fp32_target():
+    """В обучении веса bf16: клип должен работать и не менять dtype."""
+    torch.manual_seed(0)
+    E, F, H = 4, 64, 32
+    p = nn.Parameter(torch.randn(E, F, H, dtype=torch.bfloat16))
+    g = torch.randn(E, F, H, dtype=torch.bfloat16) * 1e-3
+    g[1] = torch.randn(F, H, dtype=torch.bfloat16) * 100.0
+    p.grad = g.clone()
+    pn = p.detach().reshape(E, -1).norm(dim=1)
+    st = adaptive_clip_grad_([("experts", p)], clip_factor=0.01,
+                             eps=1e-3, expert_dim0=E)
+    assert st["clipped"] == 1, st
+    assert p.grad.dtype == torch.bfloat16, p.grad.dtype
+    after = p.grad.reshape(E, -1).norm(dim=1)
+    # bf16 грубее fp32, допускаем относительную ошибку ~5%
+    assert abs(after[1].item() - 0.01 * pn[1].item()) < 0.05 * 0.01 * pn[1].item()
+    for i in (0, 2, 3):
+        assert torch.equal(p.grad[i], g[i]), f"эксперт {i} не должен меняться"
+
+
+def test_backstop_bounds_global_norm():
+    torch.manual_seed(0)
+    p = nn.Parameter(torch.randn(8, 8))
+    p.grad = torch.randn(8, 8) * 100
+    st = adaptive_clip_grad_([("w", p)], clip_factor=1e9, eps=0.0,
+                             backstop=1.0)
+    assert st["clipped"] == 0, st
+    assert st["backstop"] > 0, st
+    assert abs(p.grad.norm().item() - 1.0) < 1e-4, p.grad.norm().item()
+
+
+def test_top_lists_worst_tensor():
+    torch.manual_seed(0)
+    p = nn.Parameter(torch.randn(4, 4))
+    q = nn.Parameter(torch.randn(4, 4))
+    p.grad = torch.randn(4, 4) * 1e-3
+    q.grad = torch.randn(4, 4) * 100
+    st = adaptive_clip_grad_([("small", p), ("huge", q)],
+                             clip_factor=0.01, eps=0.0)
+    assert st["max_name"] == "huge", st
+    assert st["top"][0][0] == "huge", st
+    assert st["top"][0][1] >= st["top"][-1][1], st
+
+
+def main():
+    test_no_clip_when_below_factor()
+    test_2d_clip_preserves_direction()
+    test_1d_is_skipped()
+    test_per_expert_clips_only_spiking_expert()
+    test_per_expert_bf16_matches_fp32_target()
+    test_backstop_bounds_global_norm()
+    test_top_lists_worst_tensor()
+    print("OK: AGC tests passed")
+
+
+if __name__ == "__main__":
+    main()

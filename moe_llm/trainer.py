@@ -14,6 +14,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+from .clipping import adaptive_clip_grad_
 from .config import ModelConfig, TrainConfig
 from .data import MmapDataset
 from .model import QwenMoE
@@ -134,6 +135,11 @@ class Trainer:
         }
         if tc.dtype not in _dtypes:
             raise ValueError(f"dtype должен быть одним из {sorted(_dtypes)}")
+        if tc.grad_clip_mode not in ("global", "agc"):
+            raise ValueError(
+                f"grad_clip_mode должен быть 'global' или 'agc', "
+                f"получено {tc.grad_clip_mode!r}"
+            )
         self.dtype = _dtypes[tc.dtype]
 
         self.model = QwenMoE(mc).to(self.device, self.dtype)
@@ -214,8 +220,23 @@ class Trainer:
             step_loads = torch.stack(out["aux"]["loads"]).detach()  # (L, E)
             loads = step_loads if loads is None else loads + step_loads
         loads = loads / tc.gradient_accumulation_steps
-        # норма ДО клипа: если она заметно > grad_clip, клип режет почти каждый шаг
-        grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), tc.grad_clip)
+        # Клип. "global" — прежний clip_grad_norm_. "agc" — каждый тензор
+        # (для MoE — каждый эксперт) ограничивается относительно ||p||, чтобы
+        # выброс одного эксперта не масштабировал градиенты всей модели.
+        if tc.grad_clip_mode == "agc":
+            clip = adaptive_clip_grad_(
+                self.model.named_parameters(),
+                clip_factor=tc.agc_clip_factor,
+                eps=tc.agc_eps,
+                expert_dim0=self.mc.num_experts if tc.agc_per_expert else None,
+                backstop=tc.agc_backstop,
+            )
+            grad_norm = float(clip["global_norm"])
+        else:
+            clip = None
+            grad_norm = float(
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), tc.grad_clip)
+            )
         self.opt.step()
         if self.ema is not None and self.step % tc.ema_update_every == 0:
             self.ema.update(self.model)
@@ -229,6 +250,7 @@ class Trainer:
             "aux": total_aux / ga,
             "mtp": total_mtp / ga,
             "grad_norm": float(grad_norm),
+            "clip": clip,
             "loads": [loads[i] for i in range(loads.shape[0])],
             "drop": drop / ga,
         }
@@ -285,14 +307,26 @@ class Trainer:
                         f"  mem {torch.cuda.memory_allocated() / 2**30:.1f}/"
                         f"{torch.cuda.memory_reserved() / 2**30:.1f}G"
                     )
+                cl = stats.get("clip")
+                agc = ""
+                if cl is not None:
+                    agc = f"  agc {cl['clipped']}  mx {cl['max_ratio']:.4f}"
                 print(
                     f"step {self.step:>7}/{tc.max_steps}  loss {stats['loss']:.4f}  "
                     f"lr {lr:.2e}  tok/s {tps/1000:.1f}k  load_ent {ent:.3f}  "
                     f"drop {stats['drop']*100:.1f}%  "
                     f"ce {stats['ce']:.4f}  aux {stats['aux']:.4f}  "
-                    f"mtp {stats['mtp']:.4f}  gn {stats['grad_norm']:.2f}{mem}",
+                    f"mtp {stats['mtp']:.4f}  gn {stats['grad_norm']:.2f}{agc}{mem}",
                     flush=True,
                 )
+                if (cl is not None and tc.agc_log_spike > 0
+                        and cl["global_norm"] >= tc.agc_log_spike):
+                    top = " ".join(f"{n}[{r:.2f}]" for n, r, _ in cl["top"])
+                    print(
+                        f"  grad spike step {self.step}: "
+                        f"gn {cl['global_norm']:.2f}  {top}",
+                        flush=True,
+                    )
             if self.eval_ds is not None and self.step % tc.eval_interval == 0:
                 ev = self.evaluate()
                 print(f"  eval loss {ev:.4f}", flush=True)

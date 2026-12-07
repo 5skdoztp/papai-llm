@@ -152,7 +152,17 @@ class TrainConfig:
     weight_decay: float = 0.1
     betas: tuple[float, float] = (0.9, 0.95)
     eps: float = 1e-8
-    grad_clip: float = 1.0
+    # Клип градиентов:
+    #   "global" — прежний clip_grad_norm_ (масштабирует все градиенты разом);
+    #   "agc"    — покомпонентный адаптивный клип: ||g_i|| <= agc_clip_factor*||p_i||,
+    #              для MoE-экспертов — по каждому эксперту отдельно.
+    grad_clip_mode: str = "agc"
+    grad_clip: float = 1.0        # используется в режиме "global"
+    agc_clip_factor: float = 0.01  # lambda: клип при ||g||/||p|| > lambda
+    agc_eps: float = 1e-3          # защита от деления на ноль
+    agc_per_expert: bool = True    # клипать 3D-тензоры экспертов по экспертам
+    agc_backstop: float = 0.0      # >0 — глобальный клип после AGC (страховка)
+    agc_log_spike: float = 5.0     # печатать top-3 тензоров при gn выше порога
     warmup_steps: int = 2000      # 131M токенов при 64k/шаг
     # 64k токенов/шаг (4096 x 16): 180k шагов ≈ 10B суммарно
     # (первые 54.5k шли по 32k, поэтому не 11.8B)
