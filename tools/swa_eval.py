@@ -48,6 +48,24 @@ def list_ckpts(run_dir: str) -> list[Path]:
     return sorted(ck, key=lambda p: int(p.name.split("-")[1]))
 
 
+def pick_recent(ck: list[Path], n: int, min_gap: int) -> list[Path]:
+    """Последние n чекпоинтов, разнесённых хотя бы на min_gap шагов.
+
+    STOP-сохранение оставляет почти-дубликат (step-63000 и step-63001).
+    Без этого фильтра SWA усредняла бы один и тот же вес дважды и теряла
+    более старый, реально отличающийся чекпоинт.
+    """
+    picked: list[Path] = []
+    for p in reversed(ck):
+        step = int(p.name.split("-")[1])
+        if picked and int(picked[-1].name.split("-")[1]) - step < min_gap:
+            continue
+        picked.append(p)
+        if len(picked) == n:
+            break
+    return list(reversed(picked))
+
+
 def load_cfg(ckpt_dir: Path) -> ModelConfig:
     raw = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
     known = {f.name for f in fields(ModelConfig)}
@@ -83,7 +101,10 @@ def run_once(args, tokens: np.ndarray) -> int | None:
     if len(ck) < args.last:
         print(f"мало чекпоинтов: {len(ck)} < {args.last}", flush=True)
         return None
-    use = ck[-args.last:]
+    use = pick_recent(ck, args.last, args.min_gap)
+    if len(use) < 2:
+        print(f"мало разнесённых чекпоинтов: {len(use)} < 2", flush=True)
+        return None
     steps = [int(p.name.split("-")[1]) for p in use]
     print(f"SWA из {len(use)} чекпоинтов: {steps}", flush=True)
 
@@ -126,6 +147,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-dir", default="runs/qwen38-moe-2b")
     ap.add_argument("--last", type=int, default=3, help="сколько последних чекпоинтов усреднять")
+    ap.add_argument("--min-gap", type=int, default=100,
+                    help="не брать чекпоинты ближе N шагов (STOP-двойники)")
     ap.add_argument("--eval-bin", default="data/ru/heldout_fw2.bin",
                     help="clean held-out (не train_eval.bin: он пересекается с train)")
     ap.add_argument("--limit-tokens", type=int, default=40_000,
