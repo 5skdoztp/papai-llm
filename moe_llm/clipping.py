@@ -62,15 +62,18 @@ def adaptive_clip_grad_(named_parameters, clip_factor: float = 0.01,
         top_k: сколько тензоров вернуть в ``top`` для диагностики спайков.
 
     Returns:
-        dict с ``global_norm`` (до клипа), ``clipped`` (сколько тензоров/экспертов
-        зажато), ``total``, ``max_ratio``, ``max_name``, ``top`` и ``backstop``.
+        dict с ``global_norm`` (до клипа), ``clipped_norm`` (после клипа, если
+        что-то зажато), ``clipped`` (сколько тензоров/экспертов зажато),
+        ``total``, ``max_ratio``, ``max_name``, ``top`` и ``backstop``.
     """
+    # materialize: по генератору нельзя пройти дважды (клип + backstop + норма)
+    params = list(named_parameters)
     total_sq: Tensor | None = None
     clipped_t: Tensor | None = None
     total = 0
     entries: list[tuple[str, Tensor, Tensor]] = []  # name, ratio, grad_norm
 
-    for name, p in named_parameters:
+    for name, p in params:
         g = p.grad
         if g is None:
             continue
@@ -128,12 +131,25 @@ def adaptive_clip_grad_(named_parameters, clip_factor: float = 0.01,
     backstop_scale = 0.0
     if backstop and backstop > 0 and gnorm > backstop:
         backstop_scale = backstop / (gnorm + 1e-12)
-        for _, p in named_parameters:
+        for _, p in params:
             if p.grad is not None:
                 p.grad.mul_(backstop_scale)
 
+    # норма после клипа — только если что-то реально зажали (иначе лишний проход)
+    clipped_norm = 0.0
+    if clipped:
+        post_sq: Tensor | None = None
+        for _, p in params:
+            if p.grad is None:
+                continue
+            gsq = _sum_sq(p.grad)
+            post_sq = gsq if post_sq is None else post_sq + gsq
+        if post_sq is not None:
+            clipped_norm = float(post_sq.sqrt().item())
+
     return {
         "global_norm": gnorm,
+        "clipped_norm": clipped_norm,
         "clipped": clipped,
         "total": total,
         "max_ratio": max_ratio,

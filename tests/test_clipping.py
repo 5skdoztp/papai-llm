@@ -95,6 +95,37 @@ def test_backstop_bounds_global_norm():
     assert abs(p.grad.norm().item() - 1.0) < 1e-4, p.grad.norm().item()
 
 
+def test_backstop_works_with_generator():
+    """trainer передаёт named_parameters() — генератор, а не список.
+
+    Регрессия: повторная итерация по уже исчерпанному генератору молча
+    пропускала backstop.
+    """
+    torch.manual_seed(0)
+    p = nn.Parameter(torch.randn(8, 8))
+    p.grad = torch.randn(8, 8) * 100
+    gen = ((name, prm) for name, prm in [("w", p)])
+    st = adaptive_clip_grad_(gen, clip_factor=1e9, eps=0.0, backstop=1.0)
+    assert st["backstop"] > 0, st
+    assert abs(p.grad.norm().item() - 1.0) < 1e-4, p.grad.norm().item()
+
+
+def test_clipped_norm_reports_post_clip():
+    torch.manual_seed(0)
+    p = nn.Parameter(torch.randn(8, 8))
+    p.grad = torch.randn(8, 8) * 100
+    st = adaptive_clip_grad_([("w", p)], clip_factor=0.01, eps=0.0)
+    assert st["clipped"] == 1, st
+    assert st["clipped_norm"] > 0, st
+    assert st["clipped_norm"] < st["global_norm"] * 0.1, st
+    assert abs(st["clipped_norm"] - p.grad.norm().item()) < 1e-4, st
+    # если клипа не было, поле остаётся нулём (лишний проход не делается)
+    p2 = nn.Parameter(torch.randn(4, 4))
+    p2.grad = torch.randn(4, 4) * 1e-4
+    st2 = adaptive_clip_grad_([("w2", p2)], clip_factor=0.01, eps=0.0)
+    assert st2["clipped"] == 0 and st2["clipped_norm"] == 0.0, st2
+
+
 def test_top_lists_worst_tensor():
     torch.manual_seed(0)
     p = nn.Parameter(torch.randn(4, 4))
@@ -115,6 +146,8 @@ def main():
     test_per_expert_clips_only_spiking_expert()
     test_per_expert_bf16_matches_fp32_target()
     test_backstop_bounds_global_norm()
+    test_backstop_works_with_generator()
+    test_clipped_norm_reports_post_clip()
     test_top_lists_worst_tensor()
     print("OK: AGC tests passed")
 

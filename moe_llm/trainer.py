@@ -324,7 +324,8 @@ class Trainer:
                     top = " ".join(f"{n}[{r:.2f}]" for n, r, _ in cl["top"])
                     print(
                         f"  grad spike step {self.step}: "
-                        f"gn {cl['global_norm']:.2f}  {top}",
+                        f"gn {cl['global_norm']:.2f} -> "
+                        f"{cl['clipped_norm']:.2f}  {top}",
                         flush=True,
                     )
             if self.eval_ds is not None and self.step % tc.eval_interval == 0:
