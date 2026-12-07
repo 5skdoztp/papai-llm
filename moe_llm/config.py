@@ -21,7 +21,7 @@ class ModelConfig:
     num_hidden_layers: int = 12
     rms_norm_eps: float = 1e-6
     rope_theta: float = 1_000_000.0
-    max_position_embeddings: int = 4096
+    max_position_embeddings: int = 8192
     attention_scaling: float = 1.0
 
     # -------- полносвязное внимание (GQA + гейт выхода) --------
@@ -140,10 +140,11 @@ class TrainConfig:
     eval_manifest: str = "data/ru/heldout_fw2.bin"
 
     # размеры батча (в токенах): seq_len * accum = токенов на шаг оптимизатора
-    # 64k токенов/шаг (seq 4096 x accum 16) — на пределе 16 ГБ
-    seq_len: int = 4096
+    # Держим 64k токенов/шаг: seq 8192 x accum 8 (было 4096 x 16).
+    # accum уменьшен вдвое, чтобы эффективный батч не удвоился.
+    seq_len: int = 8192
     micro_batch_seqs: int = 1
-    gradient_accumulation_steps: int = 16
+    gradient_accumulation_steps: int = 8
 
     # оптимизация
     optimizer: str = "int8_adamw"
@@ -164,9 +165,9 @@ class TrainConfig:
     agc_backstop: float = 0.0      # >0 — глобальный клип после AGC (страховка)
     agc_log_spike: float = 5.0     # печатать top-3 тензоров при gn выше порога
     warmup_steps: int = 2000      # 131M токенов при 64k/шаг
-    # 64k токенов/шаг (4096 x 16): 180k шагов ≈ 10B суммарно
-    # (первые 54.5k шли по 32k, поэтому не 11.8B)
-    max_steps: int = 180_000      # ~10B токенов суммарно
+    # 64k токенов/шаг (8192 x 8). До 54.5k шли по 32k, дальше по 64k:
+    # 54.5k*32k + (125k-54.5k)*64k ≈ 6.3B токенов суммарно.
+    max_steps: int = 125_000
     seed: int = 1234
 
     # смешанная точность / память
@@ -188,11 +189,14 @@ class TrainConfig:
     # журналирование и чекпоинты
     log_interval: int = 20
     eval_interval: int = 1000
+    # Eval намеренно считаем на 4096: те же окна, что и во всей истории
+    # (Random(42) + seq_len), поэтому цифры сравнимы, и вдвое меньше памяти.
+    eval_seq_len: int = 4096
     eval_batches: int = 100
     save_interval: int = 1000     # ~3 ч при 64k/шаг и 6k tok/s
-    keep_last: int = 3
+    keep_last: int = 5
     output_dir: str = "runs/qwen38-moe-2b"
-    block_size_cache_mb: int = 4096
+    block_size_cache_mb: int = 8192
 
     def to_dict(self) -> dict:
         return asdict(self)

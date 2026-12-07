@@ -42,12 +42,25 @@ class Rotary(nn.Module):
         self.max_pos = max_pos
         self._cache: tuple[Tensor, Tensor] | None = None
 
+    def _build_cache(self, n: int, device: torch.device) -> None:
+        t = torch.arange(n, device=device).float()
+        f = t[:, None] * self.inv_freq.to(device)[None]
+        emb = torch.cat((f, f), dim=-1)
+        self._cache = (emb.cos(), emb.sin())
+        # запоминаем фактический размер: конфиг может отставать от seq_len
+        self.max_pos = n
+
     def forward(self, positions: Tensor) -> tuple[Tensor, Tensor]:
-        if self._cache is None or self._cache[0].device != positions.device:
-            t = torch.arange(self.max_pos, device=positions.device).float()
-            f = t[:, None] * self.inv_freq.to(positions.device)[None]
-            emb = torch.cat((f, f), dim=-1)
-            self._cache = (emb.cos(), emb.sin())
+        # Кэш растёт по требованию: если позиции вышли за max_pos (например,
+        # seq_len подняли выше max_position_embeddings), достраиваем его,
+        # иначе cos[positions] даёт out-of-bounds и CUDA device-side assert.
+        need = int(positions.max()) + 1 if positions.numel() else 1
+        if (
+            self._cache is None
+            or self._cache[0].device != positions.device
+            or need > self.max_pos
+        ):
+            self._build_cache(max(need, self.max_pos), positions.device)
         cos, sin = self._cache
         return cos[positions], sin[positions]
 

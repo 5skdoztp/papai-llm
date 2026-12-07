@@ -147,6 +147,16 @@ class Trainer:
                 raise ValueError(
                     f"ema_update_every должен быть >= 1, получено {tc.ema_update_every}"
                 )
+        if tc.seq_len > mc.max_position_embeddings:
+            raise ValueError(
+                f"seq_len ({tc.seq_len}) больше max_position_embeddings "
+                f"({mc.max_position_embeddings}); поднимите max_position_embeddings"
+            )
+        if tc.eval_seq_len > mc.max_position_embeddings:
+            raise ValueError(
+                f"eval_seq_len ({tc.eval_seq_len}) больше max_position_embeddings "
+                f"({mc.max_position_embeddings})"
+            )
         self.dtype = _dtypes[tc.dtype]
 
         self.model = QwenMoE(mc).to(self.device, self.dtype)
@@ -165,7 +175,7 @@ class Trainer:
         self.train_ds = MmapDataset(tc.train_manifest, tc.seq_len)
         self.rng = random.Random(tc.seed)
         self.eval_ds = (
-            MmapDataset(tc.eval_manifest, tc.seq_len)
+            MmapDataset(tc.eval_manifest, tc.eval_seq_len)
             if tc.eval_manifest and Path(tc.eval_manifest).exists() else None
         )
         self.step = 0
