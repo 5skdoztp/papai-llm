@@ -140,6 +140,13 @@ class Trainer:
                 f"grad_clip_mode должен быть 'global' или 'agc', "
                 f"получено {tc.grad_clip_mode!r}"
             )
+        if tc.use_ema:
+            if not (0.0 < tc.ema_decay < 1.0):
+                raise ValueError(f"ema_decay должен быть в (0, 1), получено {tc.ema_decay}")
+            if tc.ema_update_every < 1:
+                raise ValueError(
+                    f"ema_update_every должен быть >= 1, получено {tc.ema_update_every}"
+                )
         self.dtype = _dtypes[tc.dtype]
 
         self.model = QwenMoE(mc).to(self.device, self.dtype)

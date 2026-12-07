@@ -172,7 +172,10 @@ class EMA:
         for name, p in model.named_parameters():
             if p.requires_grad:
                 t = p.detach().to(dtype)
-                self.shadow[name] = t.cpu() if offload else t.clone()
+                t = t.cpu() if offload else t
+                # clone обязателен: .to(dtype).cpu() может вернуть сам тензор
+                # (если он уже на CPU в нужном dtype), иначе тень алиасит веса.
+                self.shadow[name] = t.clone()
 
     @torch.no_grad()
     def update(self, model: torch.nn.Module) -> None:

@@ -20,6 +20,7 @@ import torch  # noqa: E402
 
 from moe_llm.config import ModelConfig, TrainConfig  # noqa: E402
 from moe_llm.model import estimate_counts  # noqa: E402
+from moe_llm.optimizer import EMA  # noqa: E402
 from moe_llm.trainer import Trainer, latest_ckpt, load_ckpt  # noqa: E402
 
 
@@ -34,6 +35,9 @@ def main():
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--no-ema", action="store_true")
+    ap.add_argument("--reset-ema", action="store_true",
+                    help="при resume пересоздать EMA из текущих весов модели "
+                         "(нужно после смены ema_decay)")
     ap.add_argument("--train-manifest", default=None)
     ap.add_argument("--eval-manifest", default=None)
     ap.add_argument("--output-dir", default=None)
@@ -79,8 +83,14 @@ def main():
     if args.resume:
         ck = latest_ckpt(tc.output_dir)
         if ck:
-            step = load_ckpt(ck, tr.model, tr.opt, tr.ema, tr.rng)
+            # --reset-ema: не грузим старое (возможно, отравленное) состояние,
+            # а после загрузки весов создаём EMA заново из них.
+            step = load_ckpt(ck, tr.model, tr.opt,
+                             None if args.reset_ema else tr.ema, tr.rng)
             tr.step = step
+            if args.reset_ema and tr.ema is not None:
+                tr.ema = EMA(tr.model, tc.ema_decay, offload=tc.ema_offload)
+                print("EMA сброшена на текущие веса модели")
             print(f"resumed from {ck} (step {step})")
         else:
             print("чекпоинтов не найдено — начинаем с нуля")
