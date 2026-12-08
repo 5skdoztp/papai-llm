@@ -293,13 +293,6 @@ class MoEBlock(nn.Module):
         order = torch.argsort(flat_ids, stable=True)
         sorted_ids = flat_ids[order]
         counts = torch.bincount(sorted_ids, minlength=cfg.num_experts)
-        maxc = int(counts.max().item())
-        if maxc == 0:
-            out = torch.zeros_like(x2d)
-            return out.view(B, T, H), {
-                "load": load, "dropped": load.new_zeros(()), "aux_loss": aux_loss,
-            }
-
         # capacity factor: жёсткий предел слотов на эксперта. Без него при
         # перекосе роутера maxc растёт и паддинг (E*maxc, H) съедает всю VRAM
         # (ровно это случилось на smoke: load_ent 0.5 -> OOM).
@@ -308,26 +301,35 @@ class MoEBlock(nn.Module):
         # OOM, но в eval и генерации он искажает ответ (токен теряет вклад
         # экспертов, а результат зависит от длины контекста и соседних окон).
         # Поэтому при model.eval() capacity не применяется — dropless-инференс.
-        cap = maxc
-        if self.training:
-            if cfg.moe_capacity_factor > 0:
-                cap = max(1, int(cfg.moe_capacity_factor * n * k / cfg.num_experts))
-        elif maxc > 1:
-            # dropless-инференс, но с защитой от OOM: при коллапсе роутера
-            # maxc может дойти до n*k, и паддинг (E*maxc, H) выест VRAM.
-            # Ограничиваем буфер ~512 МиБ; в норме maxc сильно ниже предела,
-            # поэтому дропа нет и ответ не зависит от длины контекста.
-            budget = 512 * 2**20
-            cap = min(maxc, max(1, budget // (cfg.num_experts * H * x.element_size())))
-        dropped = load.new_zeros(())
-        if maxc > cap:
-            starts0 = counts.cumsum(0) - counts
-            pos0 = torch.arange(flat_ids.numel(), device=x.device) - starts0.repeat_interleave(counts)
-            keep = pos0 < cap
-            dropped = 1.0 - keep.float().mean()
-            order, sorted_ids = order[keep], sorted_ids[keep]
-            counts = counts.clamp_max(cap)
-            maxc = cap
+        if self.training and cfg.moe_capacity_factor > 0:
+            # cap известен из конфига: не тянем counts.max() с GPU ради
+            # лишнего device sync на каждый MoE-блок (их 13 x 8 за шаг).
+            maxc = max(1, int(cfg.moe_capacity_factor * n * k / cfg.num_experts))
+            cap = maxc
+        else:
+            maxc = int(counts.max().item())
+            if maxc == 0:
+                out = torch.zeros_like(x2d)
+                return out.view(B, T, H), {
+                    "load": load, "dropped": load.new_zeros(()),
+                    "aux_loss": aux_loss,
+                }
+            cap = maxc
+            if not self.training and maxc > 1:
+                # dropless-инференс, но с защитой от OOM: при коллапсе роутера
+                # maxc может дойти до n*k, и паддинг (E*maxc, H) выест VRAM.
+                # Ограничиваем буфер ~512 МиБ; в норме maxc сильно ниже предела,
+                # поэтому дропа нет и ответ не зависит от длины контекста.
+                budget = 512 * 2**20
+                cap = min(maxc, max(1, budget // (cfg.num_experts * H * x.element_size())))
+
+        starts0 = counts.cumsum(0) - counts
+        pos0 = torch.arange(flat_ids.numel(), device=x.device) - starts0.repeat_interleave(counts)
+        keep = pos0 < cap
+        dropped = 1.0 - keep.float().mean()
+        order, sorted_ids = order[keep], sorted_ids[keep]
+        counts = counts.clamp_max(cap)
+        maxc = cap
 
         starts = counts.cumsum(0) - counts
         pos = torch.arange(sorted_ids.numel(), device=x.device) - starts.repeat_interleave(counts)
