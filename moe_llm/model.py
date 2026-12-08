@@ -28,10 +28,10 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: Tensor) -> Tensor:
-        dtype = x.dtype
-        x = x.float()
-        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-        return (x * self.weight.float()).to(dtype)
+        # F.rms_norm считает во fp32 внутри ядра и не материализует fp32-копию
+        # входа (старый x.float() сохранял в графе ~2 fp32-тензора на норму:
+        # при seq 16384 это ~100 МиБ каждый, и MoE-рекомпиляция упиралась в 16 ГиБ).
+        return F.rms_norm(x, (x.shape[-1],), self.weight, self.eps)
 
 
 class Rotary(nn.Module):
@@ -221,13 +221,6 @@ class Experts(nn.Module):
         h = F.silu(x @ self.gate.transpose(1, 2)) * (x @ self.up.transpose(1, 2))
         return h @ self.down.transpose(1, 2)
 
-    def forward_group(self, x: Tensor, e0: int, e1: int) -> Tensor:
-        """Те же эксперты [e0, e1), но без буфера на всю сетку (для MoE-чанков)."""
-        h = F.silu(x @ self.gate[e0:e1].transpose(1, 2)) * (
-            x @ self.up[e0:e1].transpose(1, 2)
-        )
-        return h @ self.down[e0:e1].transpose(1, 2)
-
 
 class MoEBlock(nn.Module):
     """Sigmoid-роутер с loss-free балансировкой (bias-коррекция) + общий эксперт.
@@ -344,24 +337,39 @@ class MoEBlock(nn.Module):
         # поэтому границы группы — это просто префиксные суммы counts.
         acc = torch.zeros_like(x2d)
         group = cfg.moe_expert_chunk if cfg.moe_expert_chunk > 0 else cfg.num_experts
+        dchunk = getattr(cfg, "moe_down_chunk", 0) or group
         bounds = torch.cat((counts.new_zeros(1), counts.cumsum(0))).tolist()
         for e0 in range(0, cfg.num_experts, group):
             e1 = min(e0 + group, cfg.num_experts)
             lo, hi = bounds[e0], bounds[e1]
             if hi == lo:
                 continue
+            g = e1 - e0
             sub_src = src[lo:hi]
             sub_w = w_sorted[lo:hi]
             # локальный слот внутри группы: (эксперт - e0) * maxc + позиция
             local = (sorted_ids[lo:hi] - e0) * maxc + pos[lo:hi]
             x_sub = x2d[sub_src]                      # (m, H)
-            padded = x_sub.new_zeros((e1 - e0) * maxc, H)
+            padded = x_sub.new_zeros(g * maxc, H)
             padded[local] = x_sub
-            out = self.experts.forward_group(
-                padded.view(e1 - e0, maxc, H), e0, e1
-            ).view((e1 - e0) * maxc, H)
-            out = out[local] * sub_w.unsqueeze(-1)
-            acc.index_add_(0, sub_src, out.to(acc.dtype))
+            p3 = padded.view(g, maxc, H)
+            # gate/up — на всю группу (крупный bmm), down — подгруппами:
+            # полный (g*maxc, H) ~0.4 ГиБ при seq 16384, а gather по нему
+            # добавляет ещё столько же; на пике рекомпиляции это и был OOM.
+            h = F.silu(p3 @ self.experts.gate[e0:e1].transpose(1, 2)) * (
+                p3 @ self.experts.up[e0:e1].transpose(1, 2)
+            )                                          # (g, maxc, ffn)
+            for j0 in range(0, g, dchunk):
+                j1 = min(j0 + dchunk, g)
+                a, b = bounds[e0 + j0] - lo, bounds[e0 + j1] - lo
+                if b == a:
+                    continue
+                o = (
+                    h[j0:j1]
+                    @ self.experts.down[e0 + j0:e0 + j1].transpose(1, 2)
+                ).reshape(-1, H)                  # ((j1-j0)*maxc, H)
+                o = o[local[a:b] - j0 * maxc] * sub_w[a:b].unsqueeze(-1)
+                acc.index_add_(0, sub_src[a:b], o.to(acc.dtype))
 
         for e in self.shared:
             acc = acc + e(x2d)
@@ -410,7 +418,11 @@ class MTPHead(nn.Module):
         return self.norm(out), aux
 
 
-_CE_CHUNK = 512
+# Чанк CE: логиты (chunk, vocab) в bf16 + fp32-копия внутри log_softmax.
+# 256 при vocab 65536 — ~32 МиБ bf16 против ~64 МиБ при 512; на seq 16384
+# разница заметна на пике, а скорость почти не меняется (словарь читается
+# из кэша L2 независимо от размера чанка).
+_CE_CHUNK = 256
 
 
 def _ce_chunk(hidden: Tensor, weight: Tensor, labels: Tensor,

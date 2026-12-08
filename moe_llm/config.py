@@ -21,7 +21,7 @@ class ModelConfig:
     num_hidden_layers: int = 12
     rms_norm_eps: float = 1e-6
     rope_theta: float = 1_000_000.0
-    max_position_embeddings: int = 8192
+    max_position_embeddings: int = 16384
     attention_scaling: float = 1.0
 
     # -------- полносвязное внимание (GQA + гейт выхода) --------
@@ -63,13 +63,20 @@ class ModelConfig:
     # без него maxc растёт и паддинг (E*maxc, H) съедает VRAM. 0 — без предела.
     moe_capacity_factor: float = 2.0
     # Эксперты считаем группами, чтобы пик (E, C, H) не съедал VRAM на длинном
-    # seq: при seq 8192 буфер всех 112 экспертов ~0.4 ГиБ. 0 — без чанкования.
-    # 56 = 2 группы: ~5% быстрее, чем 32, ценой ~0.2 ГиБ пика (влезает).
-    moe_expert_chunk: int = 56
+    # seq. На seq 16384 группа 28 и 56 дают одинаковые ~7.0k tok/s (bmm уже
+    # насыщен), но 28 оставляет на ~0.13 ГиБ меньше пика. 0 — без чанкования.
+    moe_expert_chunk: int = 28
+    # down-проекция экспертов считается подгруппами уже выбранной группы:
+    # (group*maxc, H) целиком при seq 16384 — ~0.4 ГиБ, плюс столько же на
+    # gather. Подгруппы режут пик рекомпиляции, не меняя математику.
+    # 0 — считать всю группу разом.
+    moe_down_chunk: int = 8
     router_dtype_str: str = "float32"
 
     # -------- MTP (multi-token prediction) --------
-    num_mtp_layers: int = 1
+    # Выключен: на seq 16384 MTP-слой (~147M параметров + второй проход по
+    # словарю) не влезал в 16 ГиБ. Включать обратно — только с seq <= 8192.
+    num_mtp_layers: int = 0
     mtp_loss_weight: float = 0.1
 
     # -------- dropout (препринт: держим нулевым) --------
@@ -144,11 +151,12 @@ class TrainConfig:
     eval_manifest: str = "data/ru/heldout_fw2.bin"
 
     # размеры батча (в токенах): seq_len * accum = токенов на шаг оптимизатора
-    # Держим 64k токенов/шаг: seq 8192 x accum 8 (было 4096 x 16).
-    # accum уменьшен вдвое, чтобы эффективный батч не удвоился.
-    seq_len: int = 8192
+    # Держим 64k токенов/шаг: seq 16384 x accum 4 (было 8192 x 8).
+    # MTP выключен (num_mtp_layers=0) — он освобождает ~0.8 ГиБ, которых
+    # хватает на seq 16384, и ~25% compute на токен.
+    seq_len: int = 16384
     micro_batch_seqs: int = 1
-    gradient_accumulation_steps: int = 8
+    gradient_accumulation_steps: int = 4
 
     # оптимизация
     optimizer: str = "int8_adamw"
@@ -177,6 +185,11 @@ class TrainConfig:
     # смешанная точность / память
     dtype: str = "bfloat16"
     gradient_checkpointing: bool = True
+    # Держать сохранённые для backward входы чекпоинт-сегментов в CPU RAM.
+    # На seq 16384 освобождает ~0.6 ГиБ, но копии идут по одному потоку и
+    # сериализуются с compute: замер дал падение 7.0k -> 4.8k tok/s. Без этой
+    # опции 16k влезает (после RMSNorm-фикса и down-чанков), поэтому выключено.
+    offload_activations: bool = False
     torch_compile: bool = False
 
     # EMA весов (держим в CPU RAM: без fp32 master-весов он реально спасает сходимость)

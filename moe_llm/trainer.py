@@ -216,7 +216,15 @@ class Trainer:
         for _ in range(tc.gradient_accumulation_steps):
             x, y = self._batch()
             with torch.autocast(self.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
-                out = self.model(x, labels=y)
+                # _saved_activations_on_cpu переносит сохранённые для backward
+                # входы checkpoint-сегментов в CPU RAM (неблокирующе). Внутри
+                # чекпоинт-сегментов тензоры не сохраняются, поэтому на GPU
+                # остаются только границы слоёв (~0.6 ГиБ на seq 16384).
+                if tc.offload_activations and tc.gradient_checkpointing:
+                    with _saved_activations_on_cpu(pin_memory=True):
+                        out = self.model(x, labels=y)
+                else:
+                    out = self.model(x, labels=y)
             loss = out["loss"]
             # компоненты для диагностики спайков: чистый CE, вклад aux
             # (out["loss"] = CE + coef*mean(aux_losses)) и вклад MTP
@@ -376,6 +384,40 @@ def _wrap_ckpt(fn, checkpoint):
         return checkpoint(fn, *args, use_reentrant=False, **kwargs)
 
     return wrapped
+
+
+@contextlib.contextmanager
+def _saved_activations_on_cpu(pin_memory: bool = True):
+    """Аналог torch.autograd.graph.save_on_cpu, но с неблокирующей D2H-копией.
+
+    Штатный save_on_cpu пакует через `packed.copy_(tensor)` без non_blocking,
+    то есть синхронно ждёт каждую копию на хосте: на seq 16384 это 12 копий
+    по 48 МиБ за micro-batch и падение скорости с ~7.0k до ~4.8k tok/s.
+    Копия в пинованную память с non_blocking=True идёт в том же потоке, а
+    распаковка (H2D, тоже non_blocking) заказана после неё — порядок соблюдён.
+    """
+    dev_mod = torch.cuda
+
+    def pack(tensor: torch.Tensor):
+        if tensor.device.type != "cuda":
+            return tensor.device, tensor
+        if pin_memory and dev_mod.is_available():
+            buf = torch.empty(
+                tensor.size(), dtype=tensor.dtype, layout=tensor.layout,
+                pin_memory=True,
+            )
+            buf.copy_(tensor, non_blocking=True)
+            return tensor.device, buf
+        return tensor.device, tensor.cpu()
+
+    def unpack(packed):
+        device, tensor = packed
+        if tensor.device.type == "cuda":
+            return tensor
+        return tensor.to(device, non_blocking=pin_memory)
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+        yield
 
 
 def _load_entropy(load: torch.Tensor) -> float:

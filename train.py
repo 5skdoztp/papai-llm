@@ -37,6 +37,9 @@ def main():
     ap.add_argument("--no-fla", action="store_true", help="отключить Triton-ядро fla")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--resume-from", default=None,
+                    help="явный путь к model.pt (например, после смены "
+                         "архитектуры); подразумевает --resume")
     ap.add_argument("--no-ema", action="store_true")
     ap.add_argument("--reset-ema", action="store_true",
                     help="при resume пересоздать EMA из текущих весов модели "
@@ -90,8 +93,8 @@ def main():
         print("EMA: выключена")
 
     tr = Trainer(mc, tc, device=args.device)
-    if args.resume:
-        ck = latest_ckpt(tc.output_dir)
+    if args.resume or args.resume_from:
+        ck = args.resume_from or latest_ckpt(tc.output_dir)
         if ck:
             # --reset-ema: не грузим старое (возможно, отравленное) состояние,
             # а после загрузки весов создаём EMA заново из них.

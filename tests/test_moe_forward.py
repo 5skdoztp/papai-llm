@@ -16,7 +16,7 @@ from moe_llm.config import ModelConfig
 from moe_llm.model import MoEBlock
 
 
-def tiny_cfg(chunk=3):
+def tiny_cfg(chunk=3, down_chunk=0):
     return ModelConfig(
         vocab_size=256,
         hidden_size=32,
@@ -36,6 +36,7 @@ def tiny_cfg(chunk=3):
         num_mtp_layers=0,
         moe_capacity_factor=2.0,
         moe_expert_chunk=chunk,
+        moe_down_chunk=down_chunk,
     )
 
 
@@ -83,9 +84,9 @@ def reference(block, x):
     return acc.view(B, T, H)
 
 
-def check(train: bool):
+def check(train: bool, chunk=3, down_chunk=0):
     torch.manual_seed(0)
-    block = MoEBlock(tiny_cfg())
+    block = MoEBlock(tiny_cfg(chunk, down_chunk))
     ref = copy.deepcopy(block)
     block.train(train)
     ref.train(train)
@@ -109,7 +110,11 @@ def check(train: bool):
 def main():
     check(train=True)   # capacity/drop путь
     check(train=False)  # dropless eval
-    print("OK: MoE grouped forward == reference (train + eval)")
+    # подгруппы down: 1 эксперт, неполная подгруппа, несколько на группу
+    for chunk, down in ((3, 1), (3, 2), (1, 1), (8, 3), (8, 8)):
+        check(train=True, chunk=chunk, down_chunk=down)
+        check(train=False, chunk=chunk, down_chunk=down)
+    print("OK: MoE grouped forward == reference (train + eval, down-чанки)")
 
 
 if __name__ == "__main__":

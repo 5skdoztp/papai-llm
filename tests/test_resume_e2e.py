@@ -50,6 +50,7 @@ def write_cfg(path: Path, model: dict, td: Path, steps: int) -> None:
             "train_manifest": str(td / "train.bin"),
             "eval_manifest": str(td / "eval.bin"),
             "seq_len": 32,
+            "eval_seq_len": 32,
             "micro_batch_seqs": 1,
             "gradient_accumulation_steps": 1,
             "max_steps": steps,
