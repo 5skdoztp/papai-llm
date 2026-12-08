@@ -88,8 +88,8 @@ def main():
     res = perplexity(model, tokens, seq_len=args.seq_len, limit_tokens=limit,
                      device=args.device)
     print(f"токенов: {res['tokens']} ({res['windows']} окон)")
-    print(f"loss: {res['loss']:.4f}   ppl: {res['ppl']:.2f}   "
-          f"bits/token: {res['bits_per_token']:.4f}")
+    print(f"loss: {res['loss']:.4f}   log ppl: {res['log_ppl']:.4f}   "
+          f"ppl: {res['ppl']:.2f}   bits/token: {res['bits_per_token']:.4f}")
 
 
 if __name__ == "__main__":

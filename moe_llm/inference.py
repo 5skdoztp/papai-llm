@@ -233,6 +233,8 @@ def perplexity(model: QwenMoE, tokens, seq_len: int = 2048,
     avg = total_nll / total_tok
     return {
         "loss": avg,
+        # логарифмическая перплексия = ln(ppl) = средний CE в натах
+        "log_ppl": avg,
         "ppl": math.exp(avg) if avg < 700 else float("inf"),
         "bits_per_token": avg / math.log(2),
         "tokens": total_tok,
