@@ -8,6 +8,9 @@
 
 import os
 
+# В torch 2.9 читается именно PYTORCH_CUDA_ALLOC_CONF (PYTORCH_ALLOC_CONF
+# молча игнорируется). Дублируем оба имени на случай смены версии.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
 import argparse

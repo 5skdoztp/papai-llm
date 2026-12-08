@@ -221,6 +221,13 @@ class Experts(nn.Module):
         h = F.silu(x @ self.gate.transpose(1, 2)) * (x @ self.up.transpose(1, 2))
         return h @ self.down.transpose(1, 2)
 
+    def forward_group(self, x: Tensor, e0: int, e1: int) -> Tensor:
+        """Те же эксперты [e0, e1), но без буфера на всю сетку (для MoE-чанков)."""
+        h = F.silu(x @ self.gate[e0:e1].transpose(1, 2)) * (
+            x @ self.up[e0:e1].transpose(1, 2)
+        )
+        return h @ self.down[e0:e1].transpose(1, 2)
+
 
 class MoEBlock(nn.Module):
     """Sigmoid-роутер с loss-free балансировкой (bias-коррекция) + общий эксперт.
@@ -324,21 +331,35 @@ class MoEBlock(nn.Module):
 
         starts = counts.cumsum(0) - counts
         pos = torch.arange(sorted_ids.numel(), device=x.device) - starts.repeat_interleave(counts)
-        slot = sorted_ids * maxc + pos
 
         src = order.div(k, rounding_mode="floor")
-        rep = x2d[src]
         w_sorted = w.reshape(-1)[order]              # (n*k,) веса в порядке сортировки
-        padded = rep.new_zeros(cfg.num_experts * maxc, H)
-        padded[slot] = rep
 
-        out = self.experts(padded.view(cfg.num_experts, maxc, H)).view(
-            cfg.num_experts * maxc, H
-        )
-
-        out = (out[slot] * w_sorted.unsqueeze(-1)).to(x2d.dtype)
+        # Эксперты считаем группами. Раньше строились буферы на весь батч:
+        # padded/out (E*maxc, H) ~ 0.4 ГиБ каждый при seq 8192, плюс rep и
+        # gather ещё по 0.2 ГиБ — на 16 ГБ это и давало OOM. Групповой проход
+        # держит только (group*maxc, H); строки экспертов уже отсортированы,
+        # поэтому границы группы — это просто префиксные суммы counts.
         acc = torch.zeros_like(x2d)
-        acc.index_add_(0, src, out)
+        group = cfg.moe_expert_chunk if cfg.moe_expert_chunk > 0 else cfg.num_experts
+        bounds = torch.cat((counts.new_zeros(1), counts.cumsum(0))).tolist()
+        for e0 in range(0, cfg.num_experts, group):
+            e1 = min(e0 + group, cfg.num_experts)
+            lo, hi = bounds[e0], bounds[e1]
+            if hi == lo:
+                continue
+            sub_src = src[lo:hi]
+            sub_w = w_sorted[lo:hi]
+            # локальный слот внутри группы: (эксперт - e0) * maxc + позиция
+            local = (sorted_ids[lo:hi] - e0) * maxc + pos[lo:hi]
+            x_sub = x2d[sub_src]                      # (m, H)
+            padded = x_sub.new_zeros((e1 - e0) * maxc, H)
+            padded[local] = x_sub
+            out = self.experts.forward_group(
+                padded.view(e1 - e0, maxc, H), e0, e1
+            ).view((e1 - e0) * maxc, H)
+            out = out[local] * sub_w.unsqueeze(-1)
+            acc.index_add_(0, sub_src, out.to(acc.dtype))
 
         for e in self.shared:
             acc = acc + e(x2d)

@@ -62,6 +62,9 @@ class ModelConfig:
     # предел слотов на эксперта = factor * (n*k/E). Защита памяти от перекоса:
     # без него maxc растёт и паддинг (E*maxc, H) съедает VRAM. 0 — без предела.
     moe_capacity_factor: float = 2.0
+    # Эксперты считаем группами, чтобы пик (E, C, H) не съедал VRAM на длинном
+    # seq: при seq 8192 буфер всех 112 экспертов ~0.4 ГиБ. 0 — без чанкования.
+    moe_expert_chunk: int = 32
     router_dtype_str: str = "float32"
 
     # -------- MTP (multi-token prediction) --------
