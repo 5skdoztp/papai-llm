@@ -53,6 +53,15 @@ class Int8AdamW(Optimizer):
             for p in group["params"]:
                 if p.grad is None:
                     continue
+                # dim<=1 (gains норм, биасы): |p|~1, а один ULP bf16 (~0.008)
+                # много больше шага lr. Без fp32-мастера обновление каждый шаг
+                # округляется обратно к тому же bf16-значению, и параметр
+                # «замерзает» (наблюдали: все RMSNorm-гейны стояли на 1.0 весь
+                # прогон). Держим fp32-мастер, в bf16-параметр копируем для forward.
+                if p.dim() <= 1:
+                    self._adam_master(p, self.state[p], beta1, beta2,
+                                      lr, eps, wd)
+                    continue
                 st = self.state[p]
                 if not st:
                     n = p.numel()
@@ -109,6 +118,34 @@ class Int8AdamW(Optimizer):
         with torch.no_grad():
             p.mul_(1 - lr * wd)  # развязанный weight decay, как в AdamW
             p.add_((-step).view_as(p).to(p.dtype))
+
+    @staticmethod
+    def _adam_master(p, st, b1, b2, lr, eps, wd) -> None:
+        """fp32-мастер для dim<=1: копит шаг в fp32, чтобы bf16 не округлял его в 0."""
+        n = p.numel()
+        if "p32" not in st:
+            # старые чекпоинты хранили тут int8-состояние — без мастера оно
+            # бесполезно, поэтому начинаем мастер с текущих весов.
+            for k in ("m_q", "m_s", "l_q", "l_s"):
+                st.pop(k, None)
+            st["p32"] = p.detach().float().clone()
+            st["m_f"] = torch.zeros(n, dtype=torch.float32, device=p.device)
+            st["v_f"] = torch.zeros(n, dtype=torch.float32, device=p.device)
+            st["numel"] = n
+            st["step"] = 0
+        st["step"] += 1
+        t = st["step"]
+        bc1 = 1 - b1**t
+        bc2 = 1 - b2**t
+        g = p.grad.detach().reshape(-1).float()
+        m, v, mp = st["m_f"], st["v_f"], st["p32"]
+        m.mul_(b1).add_(g, alpha=1 - b1)
+        v.mul_(b2).addcmul_(g, g, value=1 - b2)
+        step = lr * (m / bc1) / ((v / bc2).sqrt() + eps)
+        if wd:
+            mp.mul_(1 - lr * wd)
+        mp.sub_(step)
+        p.copy_(mp)  # bf16-копия для forward; fp32-мастер хранит разрешение
 
     @staticmethod
     def _adam_int8(p, st, b1, b2, lr, eps, wd, bc1, bc2, t) -> None:

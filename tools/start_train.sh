@@ -26,7 +26,7 @@ else
 fi
 
 # Лог только дописываем: история прогонов должна сохраняться.
-echo "# restart: seq 16384, accum 4, MTP off, chunk 28, down-chunk 8, fused RMSNorm" \
+echo "# restart: seq 16384, accum 4, MTP off, chunk 28, down-chunk 8, fused RMSNorm, fp32-master dim<=1 (нормы/биасы), router top-k по логитам + bias r=0.05" \
   >> "$OUT/train.log"
 
 env -u PYTORCH_ALLOC_CONF PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \

@@ -75,25 +75,28 @@ def main():
     for mod in mcap.modules():
         if hasattr(mod, "router"):
             mod.router.weight.data.zero_()
-    assert cfg.moe_capacity_factor > 0
-    mcap.train()
-    with torch.no_grad():
-        tr_out = mcap(ids, labels=ids, use_mtp=False)
-    mcap.eval()
-    with torch.no_grad():
-        ev_out = mcap(ids, labels=ids, use_mtp=False)
-    drop_tr = float(tr_out["aux"]["drop"])
-    drop_ev = float(ev_out["aux"]["drop"])
-    assert drop_tr > 0.3, f"в train-режиме нет capacity-дропа: {drop_tr}"
-    assert drop_ev == 0.0, f"в eval-режиме остался дроп: {drop_ev}"
-    # eval должен совпадать с dropless-расчётом и отдавать чистый CE
-    cfg.moe_capacity_factor = 0
+    # Фиксируем фактор явно (по умолчанию он может быть большим, и дропа не
+    # будет): тест проверяет сам механизм capacity, а не текущее значение.
+    orig_cap = cfg.moe_capacity_factor
+    cfg.moe_capacity_factor = 2.0
     try:
+        mcap.train()
+        with torch.no_grad():
+            tr_out = mcap(ids, labels=ids, use_mtp=False)
+        mcap.eval()
+        with torch.no_grad():
+            ev_out = mcap(ids, labels=ids, use_mtp=False)
+        drop_tr = float(tr_out["aux"]["drop"])
+        drop_ev = float(ev_out["aux"]["drop"])
+        assert drop_tr > 0.3, f"в train-режиме нет capacity-дропа: {drop_tr}"
+        assert drop_ev == 0.0, f"в eval-режиме остался дроп: {drop_ev}"
+        # eval должен совпадать с dropless-расчётом и отдавать чистый CE
+        cfg.moe_capacity_factor = 0
         mcap.train()
         with torch.no_grad():
             nodrop = mcap(ids, labels=ids, use_mtp=False)
     finally:
-        cfg.moe_capacity_factor = 2.0
+        cfg.moe_capacity_factor = orig_cap
     assert torch.allclose(ev_out["ce"], nodrop["ce"], rtol=1e-5, atol=1e-6)
     assert ev_out["loss"] >= ev_out["ce"], "aux-loss не добавлен к loss"
     print(f"OK: capacity-дроп только в train (train {drop_tr:.0%}, eval {drop_ev:.0%})")

@@ -246,7 +246,13 @@ class MoEBlock(nn.Module):
     def update_balance(self, load: Tensor) -> None:
         """Контроллер разгрузки DeepSeek-V3: сдвиг bias к недозагруженным экспертам."""
         r = self.cfg.balance_update_rate
-        # считаем в fp32: шаг 0.001 теряется в bf16 при значениях ~0.5
+        # bias живёт в пространстве логитов (см. forward): зазор между 8-м и
+        # 9-м экспертом ~0.1..1, поэтому шаг 0.05 переранжирует за десятки
+        # шагов, но не «дребезжит». Считаем в fp32: 0.05 в bf16 при |b|~1
+        # частично теряется.
+        # 0.05 (а не 0.001, как у DeepSeek): их оценки sigmoid ~O(1), у нас
+        # логиты с зазорами O(1); на реальном чекпоинте r=0.05 снижает
+        # средний drop с ~30% до ~1-3%, r=0.001 не успевал.
         b = self.router_bias.float()
         mean = load.float().mean()
         delta = torch.where(load > mean, -torch.ones_like(load), torch.ones_like(load))
@@ -264,7 +270,17 @@ class MoEBlock(nn.Module):
         x2d = x.reshape(n, H)
 
         logits = self.router(x2d).float()
-        scores = torch.sigmoid(logits) + self.router_bias.float()
+        # Сравнение экспертов — в пространстве логитов. Раньше было
+        # sigmoid(logits) + bias, и это ломалось при дрейфе логитов: их
+        # абсолютный уровень ничем не закреплён (веса-комбинации считаются
+        # softmax'ом по выбранным логитам и инвариантны к общему сдвигу),
+        # поэтому к 79k средний логит уехал к -15..-35. Тогда sigmoid ~ 0,
+        # и добавка bias (0.001) полностью перекрывала сигнал: все токены
+        # слоя выбирали один и тот же набор «универсальных» экспертов,
+        # получался drop 30% и потолок по ёмкости. В логитах на порядок
+        # важна только разность, а bias становится соизмерим с зазором
+        # между 8-м и 9-м экспертом и реально перераспределяет нагрузку.
+        scores = logits + self.router_bias.float()
         topk = scores.topk(k, dim=-1)  # (n,k)
         ids = topk.indices
         w = torch.softmax(logits.gather(-1, ids), dim=-1)

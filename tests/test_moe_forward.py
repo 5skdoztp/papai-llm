@@ -48,7 +48,7 @@ def reference(block, x):
     k = cfg.router_top_k
     x2d = x.reshape(n, H)
     logits = block.router(x2d).float()
-    scores = torch.sigmoid(logits) + block.router_bias.float()
+    scores = logits + block.router_bias.float()
     ids = scores.topk(k, dim=-1).indices
     w = torch.softmax(logits.gather(-1, ids), dim=-1)
     w = w / w.sum(-1, keepdim=True)
@@ -107,6 +107,47 @@ def check(train: bool, chunk=3, down_chunk=0):
         )
 
 
+def check_router_scale_robust():
+    """Роутинг не должен зависеть от абсолютного уровня логитов.
+
+    Регрессия: sigmoid(logits)+bias при уехавших в -15..-35 логитах давал
+    sigmoid~0, и выбор определял только bias — все токены слоя выбирали один
+    и тот же набор экспертов. Проверяем на масштабированных логитах, что
+    top-k по-прежнему различается от токена к токену.
+    """
+    torch.manual_seed(0)
+    cfg = tiny_cfg()
+    block = MoEBlock(cfg)
+    x = torch.randn(2, 64, cfg.hidden_size)
+    with torch.no_grad():
+        # большой отрицательный сдвиг логитов: sigmoid(logit) -> 0
+        block.router.weight.mul_(40.0)
+    logits = block.router(x.reshape(-1, cfg.hidden_size)).float()
+    assert logits.abs().max() > 20 and logits.std() > 5, (
+        f"логиты не уехали в насыщение: max|.|={logits.abs().max():.1f} "
+        f"std={logits.std():.1f}")
+
+    ids = block(x)[0]  # прогон с сильно отрицательными логитами не должен падать
+    assert torch.isfinite(ids).all()
+
+    with torch.no_grad():
+        scores = logits + block.router_bias.float()
+        top1 = scores.topk(cfg.router_top_k, dim=-1).indices[:, 0]
+        # при вырожденном sigmoid+bias top1 был бы один и тот же эксперт
+        assert torch.unique(top1).numel() > cfg.router_top_k, (
+            f"роутинг вырожден: разных top-1 всего {torch.unique(top1).numel()}"
+        )
+        # маленький bias (в логитах) не должен менять выбор
+        old = block.router_bias.clone()
+        block.router_bias = torch.randn_like(old) * 1e-3
+        ids_b = (logits + block.router_bias.float()).topk(
+            cfg.router_top_k, dim=-1).indices
+        block.router_bias = old
+        ids_0 = logits.topk(cfg.router_top_k, dim=-1).indices
+        assert torch.equal(ids_b, ids_0), "bias 1e-3 не должен переранжировать логиты"
+    print("OK: роутинг устойчив к дрейфу уровня логитов")
+
+
 def main():
     check(train=True)   # capacity/drop путь
     check(train=False)  # dropless eval
@@ -114,6 +155,7 @@ def main():
     for chunk, down in ((3, 1), (3, 2), (1, 1), (8, 3), (8, 8)):
         check(train=True, chunk=chunk, down_chunk=down)
         check(train=False, chunk=chunk, down_chunk=down)
+    check_router_scale_robust()
     print("OK: MoE grouped forward == reference (train + eval, down-чанки)")
 
 
