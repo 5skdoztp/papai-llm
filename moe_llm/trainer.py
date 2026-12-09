@@ -31,6 +31,24 @@ def cosine_lr(step: int, total: int, warmup: int, lr: float, min_lr: float) -> f
 
 
 # ---------- чекпоинты ----------
+def _ckpt_step(p: Path) -> int | None:
+    """Число шага из имени step-<N> или step-<N>-<суффикс>; None если не разобрать."""
+    try:
+        return int(p.name.split("-")[1])
+    except (IndexError, ValueError):
+        return None
+
+
+def _ckpt_key(p: Path) -> tuple[int, str]:
+    """Численный порядок; при равном шаге — по имени (детерминированно).
+
+    Так step-73435 и step-73435-nomtp больше не «сортируются одинаково»:
+    пара разрешается по имени, а не по порядку iterdir().
+    """
+    step = _ckpt_step(p)
+    return (step if step is not None else -1, p.name)
+
+
 def save_ckpt(model: QwenMoE, opt: Int8AdamW, ema: EMA | None, tc: TrainConfig,
               step: int, rng: random.Random, losses_hist: list[float]) -> Path:
     d = Path(tc.output_dir) / f"step-{step}"
@@ -58,14 +76,27 @@ def save_ckpt(model: QwenMoE, opt: Int8AdamW, ema: EMA | None, tc: TrainConfig,
     )
     os.replace(cfg_tmp, d / "config.json")
     os.replace(tmp, d / "model.pt")
-    # ротация: сортируем ЧИСЛЕННО. Лексикографический порядок ломается на
-    # шагах >= 10000 ("step-12000" < "step-4000") и мог удалить свежий чекпоинт.
-    ckpts = sorted(
-        (p for p in Path(tc.output_dir).iterdir()
-         if p.is_dir() and p.name.startswith("step-")),
-        key=lambda p: int(p.name.split("-")[1]),
-    )
-    for old in ckpts[:-tc.keep_last]:
+    # ротация. Правила:
+    #  * сортируем ЧИСЛЕННО (лексикографический порядок ломается на шагах
+    #    >= 10000: "step-12000" < "step-4000" и удалил бы свежий чекпоинт);
+    #  * только что записанный чекпоинт d не удаляем никогда: STOP сохраняет
+    #    шаг, не кратный save_interval, и не должен стирать сам себя;
+    #  * сначала удаляем «не по плану» — шаги, не кратные save_interval
+    #    (внеплановые/STOP-сохранения), затем плановые от старых к новым.
+    #    Внутри одного шага — по имени, чтобы step-73435 и step-73435-nomtp
+    #    удалялись детерминированно.
+    all_ckpts = [p for p in Path(tc.output_dir).iterdir()
+                 if p.is_dir() and p.name.startswith("step-")]
+
+    def _del_key(p: Path) -> tuple[int, int, str]:
+        step = _ckpt_step(p)
+        off_plan = (step is None or tc.save_interval <= 0
+                    or step % tc.save_interval != 0)
+        return (0 if off_plan else 1, step if step is not None else -1, p.name)
+
+    others = sorted((p for p in all_ckpts if p != d), key=_del_key)
+    n_delete = max(0, len(all_ckpts) - tc.keep_last)
+    for old in others[:n_delete]:
         shutil_rmtree(old)
     return d
 
@@ -110,7 +141,7 @@ def latest_ckpt(output_dir: str) -> str | None:
         return None
     ckpts = sorted((p for p in d.iterdir()
                     if p.is_dir() and p.name.startswith("step-")),
-                   key=lambda p: int(p.name.split("-")[1]))
+                   key=_ckpt_key)
     if not ckpts:
         return None
     # новый чекпоинт мог быть прерван на этапе сохранения (папка есть,

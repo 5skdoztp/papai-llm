@@ -110,6 +110,32 @@ def main():
         load_ckpt(str(td / "old.pt"), model2, opt2, ema2, rng2)
         print("OK: чекпоинт без router_bias грузится")
 
+        # ротация: внеплановые (шаг не кратен save_interval) удаляются первыми
+        with tempfile.TemporaryDirectory() as td2:
+            td2 = Path(td2)
+            tc2 = TrainConfig(output_dir=str(td2), keep_last=3,
+                              save_interval=10, use_ema=True)
+            m2, o2, e2, r2 = make_objs(mc)
+            for st in (20, 30, 35, 40):  # 35 — внеплановый (как STOP)
+                save_ckpt(m2, o2, e2, tc2, st, r2, [])
+            assert not (td2 / "step-35").exists(), \
+                "внеплановый не удалён первым"
+            assert (td2 / "step-20").exists(), \
+                "удалили старый плановый раньше внепланового"
+            assert sorted(p.name for p in td2.glob("step-*")) == \
+                ["step-20", "step-30", "step-40"]
+            print("OK: ротация удаляет внеплановые чекпоинты первыми")
+
+            # только что сохранённый внеплановый (STOP) не стирает сам себя
+            save_ckpt(m2, o2, e2, tc2, 55, r2, [])
+            assert (td2 / "step-55" / "model.pt").is_file(), \
+                "ротация удалила только что сохранённый STOP-чекпоинт"
+            assert not (td2 / "step-20").exists(), \
+                "не удалила самый старый плановый вместо свежего внепланового"
+            assert sorted(p.name for p in td2.glob("step-*")) == \
+                ["step-30", "step-40", "step-55"]
+            print("OK: ротация защищает только что сохранённый внеплановый")
+
     print("ALL OK: чекпоинты")
 
 
