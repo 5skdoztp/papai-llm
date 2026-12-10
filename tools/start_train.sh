@@ -29,7 +29,7 @@ fi
 EXTRA+=(--engram)
 
 # Лог только дописываем: история прогонов должна сохраняться.
-echo "# restart: engram/PLE on (1.6B lookup в RAM), step-83000 + новая таблица; seq 16384, accum 8, MTP off, agc_backstop 3.0" \
+echo "# restart: engram/PLE on (1.6B lookup в RAM, dim 128/buckets 2^19), с ближайшего чекпоинта + новая таблица; seq 16384, accum 8, MTP off, agc_backstop 3.0" \
   >> "$OUT/train.log"
 
 env -u PYTORCH_ALLOC_CONF PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \

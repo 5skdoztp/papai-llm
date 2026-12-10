@@ -123,8 +123,8 @@ class EngramTable:
         return b
 
     # ---- forward ----
-    def __call__(self, input_ids: Tensor) -> Tensor:
-        """``(B, T)`` -> ``(B, T, layers, dim)`` на устройстве входа."""
+    def _gather(self, input_ids: Tensor) -> Tensor:
+        """``(B, T)`` -> ``(B*T, layers*dim)`` на CPU (bf16, с автографом)."""
         B, T = input_ids.shape
         n = B * T
         idx = torch.cat([
@@ -134,8 +134,30 @@ class EngramTable:
         ]).to("cpu")
         flat = _GatherRows.apply(self.seed, self, idx)      # (orders*n, width) CPU
         # порядки суммируются: у них общий выход, градиент уходит в оба блока
-        flat = flat.view(len(self.orders), n, self.width).sum(0)
-        return flat.view(B, T, self.layers, self.dim).to(input_ids.device)
+        return flat.view(len(self.orders), n, self.width).sum(0)
+
+    def __call__(self, input_ids: Tensor) -> Tensor:
+        """``(B, T)`` -> ``(B, T, layers, dim)`` на устройстве входа.
+
+        Тянет весь срез сразу (96 МиБ на seq 16384 при dim 256). Модель
+        использует ``layer_slices``: там на GPU едет по 8 МиБ на слой и не
+        остаётся «родительского» тензора и его плотного градиента.
+        """
+        B, T = input_ids.shape
+        return self._gather(input_ids).view(
+            B, T, self.layers, self.dim).to(input_ids.device)
+
+    def layer_slices(self, input_ids: Tensor) -> list[Tensor]:
+        """По тензору ``(B, T, dim)`` на слой, уже на устройстве входа.
+
+        Так на GPU живёт только то, что нужно проекциям (по ``B*T*dim``
+        bf16 на слой), а не общий ``(B, T, layers, dim)`` плюс его градиент.
+        На пике это экономит ~2 * B*T*layers*dim*2 байт (192 МиБ при dim 256).
+        """
+        B, T = input_ids.shape
+        x = self._gather(input_ids).view(B, T, self.layers, self.dim)
+        dev = input_ids.device
+        return [x[:, :, i].to(dev) for i in range(self.layers)]
 
     # ---- backward-накопление ----
     def accumulate(self, idx: Tensor, grad_out: Tensor) -> None:

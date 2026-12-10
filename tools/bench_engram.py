@@ -34,10 +34,10 @@ def human(n: float) -> str:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--buckets", type=int, default=18,
+    ap.add_argument("--buckets", type=int, default=19,
                     help="log2 числа строк на порядок (18 -> 2^18)")
     ap.add_argument("--orders", default="2,3")
-    ap.add_argument("--dim", type=int, default=256)
+    ap.add_argument("--dim", type=int, default=128)
     ap.add_argument("--layers", type=int, default=12)
     ap.add_argument("--tokens", type=int, default=16384)
     ap.add_argument("--accum", type=int, default=8)

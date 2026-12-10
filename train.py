@@ -101,7 +101,7 @@ def main():
         print(
             f"engram: orders {mc.engram_orders}, buckets {mc.engram_buckets}, "
             f"dim {mc.engram_dim} -> таблица {c['engram_table']/1e9:.2f}B "
-            f"в RAM (~{c['engram_table']*14/1e9:.1f} ГБ с состояниями Adam), "
+            f"в RAM (~{c['engram_table']*12/1e9:.1f} ГБ с состояниями Adam), "
             f"LR {tc.engram_lr:.1e}"
         )
 

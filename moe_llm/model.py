@@ -540,14 +540,15 @@ class QwenMoE(nn.Module):
         # блоков с padding не бывает (окна из сплошного корпуса) — маска не нужна
         mask = None
         x = self.embed_tokens(input_ids)
-        eng = self.engram(input_ids) if self.engram is not None else None
+        # список по слоям, а не общий (B,T,L,D): меньше пик на GPU
+        engs = self.engram.layer_slices(input_ids) if self.engram is not None else None
         losses: dict[str, Tensor] = {}
         loads: list[Tensor] = []
         drops: list[Tensor] = []
         aux_losses: list[Tensor] = []
         for i, layer in enumerate(self.layers):
             x, aux = layer(x, positions, mask,
-                           None if eng is None else eng[:, :, i])
+                           None if engs is None else engs[i])
             loads.append(aux["load"])
             drops.append(aux["dropped"])
             aux_losses.append(aux["aux_loss"])
