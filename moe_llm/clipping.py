@@ -129,23 +129,28 @@ def adaptive_clip_grad_(named_parameters, clip_factor: float = 0.01,
         ]
 
     backstop_scale = 0.0
-    if backstop and backstop > 0 and gnorm > backstop:
-        backstop_scale = backstop / (gnorm + 1e-12)
-        for _, p in params:
-            if p.grad is not None:
-                p.grad.mul_(backstop_scale)
-
-    # норма после клипа — только если что-то реально зажали (иначе лишний проход)
     clipped_norm = 0.0
-    if clipped:
+    # норма после AGC — нужна и для backstop, и для статистики
+    if clipped or (backstop and backstop > 0):
         post_sq: Tensor | None = None
         for _, p in params:
             if p.grad is None:
                 continue
             gsq = _sum_sq(p.grad)
             post_sq = gsq if post_sq is None else post_sq + gsq
-        if post_sq is not None:
-            clipped_norm = float(post_sq.sqrt().item())
+        post_norm = float(post_sq.sqrt().item()) if post_sq is not None else 0.0
+
+        # Страховка: AGC ограничивает каждый тензор относительно ||p||, но
+        # при выбросе в одном слое суммарная норма может остаться огромной
+        # (наблюдали 115 против обычных 0.5). Абсолютный предел на суммарную
+        # норму не даёт такому шагу уронить модель.
+        if backstop and backstop > 0 and post_norm > backstop:
+            backstop_scale = backstop / (post_norm + 1e-12)
+            for _, p in params:
+                if p.grad is not None:
+                    p.grad.mul_(backstop_scale)
+            post_norm = backstop
+        clipped_norm = post_norm
 
     return {
         "global_norm": gnorm,

@@ -126,6 +126,36 @@ def test_clipped_norm_reports_post_clip():
     assert st2["clipped"] == 0 and st2["clipped_norm"] == 0.0, st2
 
 
+def test_backstop_applies_after_agc():
+    """Страховка режет суммарную норму уже после AGC.
+
+    Регрессия: на шаге 83.4k AGC сжал выброс до нормы ~115 (обычно 0.5),
+    и этого хватило, чтобы разбить модель. Абсолютный предел обязан
+    срабатывать по норме ПОСЛЕ AGC.
+    """
+    torch.manual_seed(0)
+    p = nn.Parameter(torch.randn(16, 16))
+    q = nn.Parameter(torch.randn(16, 16))
+    p.grad = torch.randn(16, 16) * 1e3
+    q.grad = torch.randn(16, 16) * 1e3
+    st = adaptive_clip_grad_([("p", p), ("q", q)], clip_factor=0.01,
+                             eps=0.0, backstop=0.5)
+    assert st["clipped"] == 2, st
+    assert st["backstop"] > 0, st
+    total = torch.cat([p.grad.reshape(-1), q.grad.reshape(-1)]).norm().item()
+    assert abs(total - 0.5) < 1e-4, total
+    assert abs(st["clipped_norm"] - total) < 1e-4, st
+
+    # норма ниже предела — backstop не трогает
+    p2 = nn.Parameter(torch.randn(4, 4))
+    p2.grad = torch.randn(4, 4) * 1e-3
+    g0 = p2.grad.clone()
+    st2 = adaptive_clip_grad_([("w", p2)], clip_factor=0.01, eps=0.0,
+                              backstop=1.0)
+    assert st2["backstop"] == 0.0, st2
+    assert torch.equal(p2.grad, g0), "backstop не должен менять мелкий градиент"
+
+
 def test_top_lists_worst_tensor():
     torch.manual_seed(0)
     p = nn.Parameter(torch.randn(4, 4))
