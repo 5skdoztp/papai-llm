@@ -24,9 +24,12 @@ if [ -n "$INIT" ]; then
 else
   EXTRA=(--resume)
 fi
+# engram/PLE-таблица (n-граммы в RAM). Нужен при каждом resume: train.py
+# собирает конфиг из кода, а не из config.json чекпоинта.
+EXTRA+=(--engram)
 
 # Лог только дописываем: история прогонов должна сохраняться.
-echo "# restart: откат 83931->83000 (всплеск gn 1408 на 83360 сломал модель), agc_backstop 3.0; seq 16384, accum 8, MTP off, router top-k по логитам + bias r=0.05" \
+echo "# restart: engram/PLE on (1.6B lookup в RAM), step-83000 + новая таблица; seq 16384, accum 8, MTP off, agc_backstop 3.0" \
   >> "$OUT/train.log"
 
 env -u PYTORCH_ALLOC_CONF PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \

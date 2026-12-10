@@ -84,6 +84,23 @@ class ModelConfig:
     num_mtp_layers: int = 0
     mtp_loss_weight: float = 0.1
 
+    # -------- engram / PLE (таблица n-грамм вне GPU) --------
+    # Как в Qwen3.8-Flash-Next: на каждый слой берётся маленький вектор из
+    # большой таблицы по хэшу последних `order` токенов. Таблица живёт в RAM,
+    # на GPU уходят только собранные строки; в llama.cpp её грузят через --ple.
+    #
+    # use_engram по умолчанию False: старые чекпоинты не содержат таблицы,
+    # включается флагом `train.py --engram` (или полем в config.json).
+    use_engram: bool = False
+    # порядки n-грамм (2 = биграммы, 3 = триграммы); каждый — свой блок строк
+    engram_orders: tuple[int, ...] = (2, 3)
+    # строк на порядок (степень двойки). 2^18 x 2 порядка x 12 слоёв x 256 =
+    # ~1.6B параметров. Больше — можно (RAM хватает), но каждая строка будет
+    # реже обновляться, а память состояний Adam растёт линейно.
+    engram_buckets: int = 1 << 18
+    # размер эмбеддинга на слой; 256 — как per-layer embeddings в Gemma/Qwen
+    engram_dim: int = 256
+
     # -------- dropout (препринт: держим нулевым) --------
     hidden_dropout: float = 0.0
 
@@ -126,6 +143,10 @@ class ModelConfig:
         known = {f.name for f in fields(cls)}
         return cls(**{k: v for k, v in raw.items() if k in known})
 
+    def __post_init__(self) -> None:
+        # из config.json кортеж приходит списком
+        self.engram_orders = tuple(int(o) for o in self.engram_orders)
+
     def validate(self) -> None:
         if self.router_top_k != self.num_experts_per_tok:
             raise ValueError("router_top_k должен совпадать с num_experts_per_tok")
@@ -140,6 +161,16 @@ class ModelConfig:
             )
         if self.num_experts_per_tok > self.num_experts:
             raise ValueError("num_experts_per_tok > num_experts")
+        if self.use_engram:
+            if not self.engram_orders or min(self.engram_orders) < 2:
+                raise ValueError("engram_orders должны быть >= 2")
+            if max(self.engram_orders) > 8:
+                raise ValueError("engram_orders: слишком длинные n-граммы (> 8)")
+            b = int(self.engram_buckets)
+            if b <= 0 or b & (b - 1):
+                raise ValueError("engram_buckets должна быть степенью двойки")
+            if self.engram_dim <= 0:
+                raise ValueError("engram_dim должен быть > 0")
 
     def assert_consistent(self) -> None:  # обратная совместимость старых вызовов
         self.validate()
@@ -185,7 +216,13 @@ class TrainConfig:
                                     # срезается до безопасного шага
     agc_log_spike: float = 5.0     # печатать top-3 тензоров при gn выше порога
     warmup_steps: int = 2000      # 131M токенов при 64k/шаг
-    # 64k токенов/шаг (8192 x 8). До 54.5k шли по 32k, дальше по 64k:
+
+    # engram / PLE: свой LR у таблицы (она стартует с нуля, даже если остов
+    # уже обучен) и мягкий прогрев, чтобы первые шаги не дёрнули таблицу.
+    # lr таблицы масштабируется тем же косинусом, что и основной.
+    engram_lr: float = 5.0e-4
+    engram_warmup_steps: int = 1000
+    engram_eps: float = 1e-8    # 64k токенов/шаг (8192 x 8). До 54.5k шли по 32k, дальше по 64k:
     # 54.5k*32k + (125k-54.5k)*64k ≈ 6.3B токенов суммарно.
     max_steps: int = 160_000
     seed: int = 1234

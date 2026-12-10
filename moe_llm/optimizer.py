@@ -230,5 +230,12 @@ class EMA:
         return {k: v.cpu() for k, v in self.shadow.items()}
 
     def load_state_dict(self, state: dict) -> None:
+        # engram-проекции появились позже старых чекпоинтов: их теней в файле
+        # может не быть. Оставляем свежую инициализацию и предупреждаем.
+        missing = [k for k in self.shadow if k not in state]
         for k in self.shadow:
-            self.shadow[k].copy_(state[k].to(self.shadow[k].device, self.dtype))
+            if k in state:
+                self.shadow[k].copy_(state[k].to(self.shadow[k].device, self.dtype))
+        if missing:
+            print(f"предупреждение: в EMA нет {len(missing)} теней "
+                  f"({missing[:2]}...) — беру текущие веса модели")

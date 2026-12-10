@@ -79,12 +79,23 @@ def load_model(ckpt: str | Path | None = None, device: str = "cuda",
     res = model.load_state_dict(state["model"], strict=False)
     # отсутствие router_bias допустимо (старые чекпоинты), всё остальное —
     # несовпадение конфигурации: молча работать со случайными весами нельзя
-    missing = [k for k in res.missing_keys if not k.endswith("router_bias")]
+    missing = [k for k in res.missing_keys
+               if not k.endswith("router_bias") and "engram_proj" not in k]
     if missing or res.unexpected_keys:
         raise RuntimeError(
             f"чекпоинт {path} не совпадает с моделью: "
             f"нет ключей {missing[:5]}, лишние {list(res.unexpected_keys)[:5]}"
         )
+
+    # engram-таблица лежит рядом с model.pt отдельным файлом
+    if getattr(model, "engram", None) is not None:
+        ep = path.parent / "engram.pt"
+        if not ep.is_file():
+            raise RuntimeError(
+                f"конфиг требует engram-таблицу, но {ep} отсутствует"
+            )
+        es = torch.load(ep, map_location="cpu", weights_only=False)
+        model.engram.load_state_dict(es["engram"])
 
     used_ema = False
     if use_ema and state.get("ema"):

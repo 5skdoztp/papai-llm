@@ -1,0 +1,214 @@
+"""Engram / PLE: таблица n-грамм в CPU RAM.
+
+Покрывает: детерминированность хэша, разреженный градиент и обновление
+только затронутых строк, отдельный чекпоинт ``engram.pt``, загрузку старого
+чекпоинта без таблицы, независимость от ``.to()``/``parameters()``/EMA.
+"""
+
+import random
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import torch
+
+from moe_llm.config import ModelConfig, TrainConfig
+from moe_llm.engram import EngramTable, ngram_ids
+from moe_llm.model import QwenMoE, estimate_counts
+from moe_llm.optimizer import EMA, Int8AdamW
+from moe_llm.trainer import load_ckpt, save_ckpt
+
+
+def tiny_config(use_engram: bool = True) -> ModelConfig:
+    return ModelConfig(
+        vocab_size=256,
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        num_linear_value_heads=2,
+        linear_value_head_dim=32,
+        linear_layers_ratio=2,
+        num_experts=4,
+        num_experts_per_tok=2,
+        router_top_k=2,
+        num_shared_experts=1,
+        moe_intermediate_size=32,
+        shared_intermediate_size=64,
+        num_mtp_layers=0,
+        max_position_embeddings=128,
+        use_engram=use_engram,
+        engram_orders=(2, 3),
+        engram_buckets=64,
+        engram_dim=8,
+    )
+
+
+def test_hash():
+    torch.manual_seed(0)
+    ids = torch.randint(0, 256, (2, 40))
+    a = ngram_ids(ids, 2, 2 ** 10, salt=123)
+    b = ngram_ids(ids, 2, 2 ** 10, salt=123)
+    assert torch.equal(a, b), "хэш должен быть детерминированным"
+    assert a.shape == ids.shape
+    assert int(a.min()) >= 0 and int(a.max()) < 2 ** 10
+    # разные порядки/соли не должны совпадать побуквенно
+    c = ngram_ids(ids, 3, 2 ** 10, salt=123)
+    assert not torch.equal(a, c)
+    # причинность: изменение последнего токена не должно менять хэши раньше
+    x = torch.randint(0, 256, (1, 40))
+    y = x.clone()
+    y[0, -1] = (int(y[0, -1]) + 1) % 256
+    hx = ngram_ids(x, 2, 64, 1)
+    hy = ngram_ids(y, 2, 64, 1)
+    assert torch.equal(hx[:, :-1], hy[:, :-1]), "n-грамма смотрит в будущее"
+    assert int(hx[0, -1]) != int(hy[0, -1])
+    print("OK: хэш n-грамм детерминирован и в диапазоне")
+
+
+def test_forward_backward_step():
+    cfg = tiny_config()
+    cfg.validate()
+    torch.manual_seed(0)
+    model = QwenMoE(cfg)
+    assert sum(p.numel() for p in model.parameters()) == estimate_counts(cfg)["total"]
+    # таблица не Parameter и не должна попадать в parameters()/state_dict
+    assert not any(n.endswith(".table") for n, _ in model.named_parameters())
+    assert "engram.table" not in model.state_dict()
+    assert model.engram.table.device.type == "cpu"
+    assert model.engram.table.dtype == torch.bfloat16
+
+    x = torch.randint(0, 256, (1, 48))
+    y = torch.randint(0, 256, (1, 48))
+    before = model.engram.table.clone()
+    out = model(x, labels=y)
+    out["loss"].backward()
+    assert model.engram._grad is not None
+    assert torch.equal(model.engram.table, before), "forward не должен менять таблицу"
+    touched = model.engram.step(1e-3)
+    changed = int((before != model.engram.table).any(dim=1).sum())
+    assert touched > 0 and changed == touched, (touched, changed)
+    assert model.engram._p32 is not None and model.engram._m is not None
+
+    # второй шаг: моменты и per-row bias correction
+    out = model(x, labels=y)
+    out["loss"].backward()
+    touched2 = model.engram.step(1e-3)
+    assert touched2 == touched, (touched2, touched)
+
+    # .to() не должен утащить таблицу на другое устройство/dtype
+    model.to("cpu", torch.float32)
+    assert model.engram.table.device.type == "cpu"
+    assert model.engram.table.dtype == torch.bfloat16
+
+    sd = model.engram.state_dict()
+    t = model.engram.table.clone()
+    model.engram.load_state_dict(sd)
+    assert torch.equal(model.engram.table, t)
+
+    # основной оптимизатор не должен видеть engram-проекции
+    groups = model.trainable_groups(0.1)
+    assert all("engram_proj" not in _name_of(model, p)
+               for g in groups for p in g["params"])
+    print("OK: forward/backward/step, только затронутые строки, .to() не трогает")
+
+
+def _name_of(model, param) -> str:
+    for n, p in model.named_parameters():
+        if p is param:
+            return n
+    return ""
+
+
+def test_ema_ignores_table():
+    cfg = tiny_config()
+    torch.manual_seed(0)
+    model = QwenMoE(cfg)
+    ema = EMA(model, 0.99)
+    assert all("engram" not in k or "engram_proj" in k for k in ema.shadow), \
+        "EMA не должна хранить таблицу"
+    print("OK: EMA не тащит таблицу")
+
+
+def test_checkpoint_roundtrip_and_legacy():
+    cfg = tiny_config()
+    cfg.validate()
+    torch.manual_seed(0)
+    model = QwenMoE(cfg)
+    opt = Int8AdamW(model.trainable_groups(0.1), lr=1e-3)
+    proj = model.engram_proj_parameters()
+    eopt = Int8AdamW(proj, lr=5e-4, weight_decay=0.0, exact=True)
+    ema = EMA(model, 0.99)
+    rng = random.Random(1)
+
+    x = torch.randint(0, 256, (1, 32))
+    for _ in range(3):
+        model.zero_grad(set_to_none=True)
+        eopt.zero_grad(set_to_none=True)
+        out = model(x, labels=x)
+        out["loss"].backward()
+        opt.step()
+        model.engram.step(1e-3)
+        eopt.step()
+
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        tc = TrainConfig(output_dir=str(td), keep_last=2, use_ema=True)
+        p = save_ckpt(model, opt, ema, tc, 7, rng, [3.0], eopt)
+        assert (p / "engram.pt").is_file(), "engram.pt не сохранён"
+        assert not list(td.glob("step-*/*.tmp")), "остались .tmp"
+
+        # загрузка в свежую модель
+        torch.manual_seed(99)
+        m2 = QwenMoE(cfg)
+        o2 = Int8AdamW(m2.trainable_groups(0.1), lr=1e-3)
+        e2 = Int8AdamW(m2.engram_proj_parameters(), lr=5e-4, weight_decay=0.0,
+                       exact=True)
+        step = load_ckpt(str(p / "model.pt"), m2, o2, None, random.Random(0), e2)
+        assert step == 7
+        assert torch.equal(m2.engram.table, model.engram.table)
+        assert m2.engram.opt_steps == model.engram.opt_steps
+        # p32 в чекпоинт не пишется (восстанавливается из bf16), а m/v — да,
+        # в int8 с масштабом на строку (поэтому сравниваем с округлением)
+        assert m2.engram._p32 is not None
+        assert torch.equal(m2.engram._row_step, model.engram._row_step)
+        assert torch.allclose(m2.engram._m.float(), model.engram._m.float(),
+                              rtol=0.02, atol=1e-3)
+        assert torch.allclose(m2.engram._v.float(), model.engram._v.float(),
+                              rtol=0.35, atol=1e-6)
+
+        # старый чекпоинт без engram.pt: таблица начинается с нуля,
+        # а EMA без теней engram-проекций не должна падать (они новые)
+        cfg_off = tiny_config(use_engram=False)
+        torch.manual_seed(5)
+        m_off = QwenMoE(cfg_off)
+        o_off = Int8AdamW(m_off.trainable_groups(0.1), lr=1e-3)
+        ema_off = EMA(m_off, 0.99)
+        p_off = save_ckpt(m_off, o_off, ema_off,
+                          TrainConfig(output_dir=str(td), keep_last=2), 8,
+                          random.Random(0), [3.0])
+        assert not (p_off / "engram.pt").exists()
+        m3 = QwenMoE(cfg)
+        o3 = Int8AdamW(m3.trainable_groups(0.1), lr=1e-3)
+        ema3 = EMA(m3, 0.99)
+        step = load_ckpt(str(p_off / "model.pt"), m3, o3, ema3,
+                         random.Random(0), None)
+        assert step == 8
+        assert m3.engram.attach_step == 8
+        assert m3.engram.table.abs().max() < 0.2
+    print("OK: чекпоинт engram.pt и загрузка старого чекпоинта без таблицы")
+
+
+def main():
+    test_hash()
+    test_forward_backward_step()
+    test_ema_ignores_table()
+    test_checkpoint_roundtrip_and_legacy()
+    print("ALL OK: engram")
+
+
+if __name__ == "__main__":
+    main()

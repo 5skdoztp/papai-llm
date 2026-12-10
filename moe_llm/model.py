@@ -18,6 +18,7 @@ from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
 from .config import ModelConfig
+from .engram import EngramTable
 from .gated_delta import chunk_gated_delta
 
 
@@ -404,8 +405,17 @@ class DecoderLayer(nn.Module):
         self.moe = MoEBlock(cfg)
         self.input_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.post_attn_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
+        # engram подмешивается в residual-поток перед блоком; проекция
+        # (dim -> hidden) — обычный Parameter, но основной оптимизатор её
+        # не трогает: у engram своя группа (см. trainable_groups).
+        self.engram_proj = (
+            nn.Linear(cfg.engram_dim, cfg.hidden_size, bias=False)
+            if cfg.use_engram else None
+        )
 
-    def forward(self, x, positions, mask=None):
+    def forward(self, x, positions, mask=None, engram=None):
+        if engram is not None:
+            x = x + self.engram_proj(engram.to(x.dtype))
         h = self.input_norm(x)
         h = self.attn(h, positions, mask) if not self.is_linear else self.attn(h, mask)
         x = x + h
@@ -480,6 +490,8 @@ class QwenMoE(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size)
+        # engram/PLE: таблица в CPU RAM, на GPU уходят только собранные строки
+        self.engram = EngramTable(cfg) if cfg.use_engram else None
         self.layers = nn.ModuleList(
             DecoderLayer(cfg, i) for i in range(cfg.num_hidden_layers)
         )
@@ -528,12 +540,14 @@ class QwenMoE(nn.Module):
         # блоков с padding не бывает (окна из сплошного корпуса) — маска не нужна
         mask = None
         x = self.embed_tokens(input_ids)
+        eng = self.engram(input_ids) if self.engram is not None else None
         losses: dict[str, Tensor] = {}
         loads: list[Tensor] = []
         drops: list[Tensor] = []
         aux_losses: list[Tensor] = []
-        for layer in self.layers:
-            x, aux = layer(x, positions, mask)
+        for i, layer in enumerate(self.layers):
+            x, aux = layer(x, positions, mask,
+                           None if eng is None else eng[:, :, i])
             loads.append(aux["load"])
             drops.append(aux["dropped"])
             aux_losses.append(aux["aux_loss"])
@@ -593,10 +607,15 @@ class QwenMoE(nn.Module):
             head.layer.moe.update_balance(load)
 
     def trainable_groups(self, weight_decay: float):
-        """No-decay: norm/conv-весы, A_log, bias'ы; остальное — с decay."""
+        """No-decay: norm/conv-весы, A_log, bias'ы; остальное — с decay.
+
+        Параметры engram-проекций исключены: у них свой оптимизатор (таблица
+        стартует с нуля посреди прогона), а состав основной группы должен
+        совпадать со старыми чекпоинтами, иначе не загрузится состояние Adam.
+        """
         decay, nodecay = [], []
         for name, p in self.named_parameters():
-            if not p.requires_grad:
+            if not p.requires_grad or "engram_proj" in name:
                 continue
             if p.dim() <= 1 or "A_log" in name or "bias" in name or "router" in name:
                 nodecay.append(p)
@@ -606,6 +625,12 @@ class QwenMoE(nn.Module):
             {"params": decay, "weight_decay": weight_decay},
             {"params": nodecay, "weight_decay": 0.0},
         ]
+
+    def engram_proj_parameters(self) -> list[nn.Parameter]:
+        if self.engram is None:
+            return []
+        return [layer.engram_proj.weight for layer in self.layers
+                if getattr(layer, "engram_proj", None) is not None]
 
 
 # ------------------------------------------------------------------
@@ -651,6 +676,14 @@ def estimate_counts(cfg: ModelConfig) -> dict:
 
     norms_per_layer = 2 * H
     final_norm = H
+    engram_proj = (
+        cfg.num_hidden_layers * H * cfg.engram_dim if cfg.use_engram else 0
+    )
+    engram_table = (
+        len(cfg.engram_orders) * cfg.engram_buckets
+        * cfg.num_hidden_layers * cfg.engram_dim
+        if cfg.use_engram else 0
+    )
     total = (
         cfg.vocab_size * H
         + cfg.n_attn_layers * attn(False)
@@ -658,6 +691,7 @@ def estimate_counts(cfg: ModelConfig) -> dict:
         + cfg.num_hidden_layers * (moe(False) + norms_per_layer)
         + mtp(False)
         + final_norm
+        + engram_proj
         + (0 if cfg.tie_word_embeddings else cfg.vocab_size * H)
     )
     active = (
@@ -667,6 +701,7 @@ def estimate_counts(cfg: ModelConfig) -> dict:
         + cfg.num_hidden_layers * (moe(True) + norms_per_layer)
         + mtp(True)
         + final_norm
+        + engram_proj
         + (0 if cfg.tie_word_embeddings else cfg.vocab_size * H)
     )
     return {
@@ -674,6 +709,8 @@ def estimate_counts(cfg: ModelConfig) -> dict:
         "active": active,
         "ratio": total / active,
         "embeddings": cfg.vocab_size * H,
+        # таблица engram — не Parameter, в total/active не входит
+        "engram_table": engram_table,
         "experts": cfg.num_hidden_layers * cfg.num_experts * expert(cfg.moe_intermediate_size)
         + cfg.num_hidden_layers * cfg.num_shared_experts * expert(cfg.shared_intermediate_size),
     }

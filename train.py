@@ -41,6 +41,10 @@ def main():
                     help="явный путь к model.pt (например, после смены "
                          "архитектуры); подразумевает --resume")
     ap.add_argument("--no-ema", action="store_true")
+    ap.add_argument("--engram", action="store_true",
+                    help="включить engram/PLE-таблицу (n-граммы в RAM); "
+                         "нужно указывать при каждом resume, пока флаг не "
+                         "попадёт в config.json чекпоинта")
     ap.add_argument("--reset-ema", action="store_true",
                     help="при resume пересоздать EMA из текущих весов модели "
                          "(нужно после смены ema_decay)")
@@ -70,6 +74,8 @@ def main():
         _gd._USE_FLA = False
     if args.no_ema:
         tc.use_ema = False
+    if args.engram:
+        mc.use_engram = True
     if args.train_manifest:
         tc.train_manifest = args.train_manifest
     if args.eval_manifest:
@@ -91,6 +97,13 @@ def main():
         )
     else:
         print("EMA: выключена")
+    if mc.use_engram:
+        print(
+            f"engram: orders {mc.engram_orders}, buckets {mc.engram_buckets}, "
+            f"dim {mc.engram_dim} -> таблица {c['engram_table']/1e9:.2f}B "
+            f"в RAM (~{c['engram_table']*14/1e9:.1f} ГБ с состояниями Adam), "
+            f"LR {tc.engram_lr:.1e}"
+        )
 
     tr = Trainer(mc, tc, device=args.device)
     if args.resume or args.resume_from:
@@ -99,7 +112,8 @@ def main():
             # --reset-ema: не грузим старое (возможно, отравленное) состояние,
             # а после загрузки весов создаём EMA заново из них.
             step = load_ckpt(ck, tr.model, tr.opt,
-                             None if args.reset_ema else tr.ema, tr.rng)
+                             None if args.reset_ema else tr.ema, tr.rng,
+                             tr.engram_opt)
             tr.step = step
             if args.reset_ema and tr.ema is not None:
                 tr.ema = EMA(tr.model, tc.ema_decay, offload=tc.ema_offload)
@@ -118,7 +132,8 @@ def main():
         from moe_llm.trainer import save_ckpt
 
         if tr.step > 0:
-            p = save_ckpt(tr.model, tr.opt, tr.ema, tc, tr.step, tr.rng, tr.losses_hist)
+            p = save_ckpt(tr.model, tr.opt, tr.ema, tc, tr.step, tr.rng,
+                          tr.losses_hist, tr.engram_opt)
             print(f"\nпрервано, чекпоинт -> {p}")
 
 

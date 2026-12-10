@@ -50,7 +50,8 @@ def _ckpt_key(p: Path) -> tuple[int, str]:
 
 
 def save_ckpt(model: QwenMoE, opt: Int8AdamW, ema: EMA | None, tc: TrainConfig,
-              step: int, rng: random.Random, losses_hist: list[float]) -> Path:
+              step: int, rng: random.Random, losses_hist: list[float],
+              engram_opt: torch.optim.Optimizer | None = None) -> Path:
     d = Path(tc.output_dir) / f"step-{step}"
     d.mkdir(parents=True, exist_ok=True)
     # атомарная запись: при kill во время save не должно остаться битого
@@ -67,6 +68,17 @@ def save_ckpt(model: QwenMoE, opt: Int8AdamW, ema: EMA | None, tc: TrainConfig,
         },
         tmp,
     )
+    # engram-таблица — отдельным файлом (она живёт в RAM и не входит в
+    # state_dict модели). Пишем до model.pt: он маркер завершённого чекпоинта.
+    if model.engram is not None:
+        eng_tmp = d / "engram.pt.tmp"
+        torch.save(
+            {
+                "engram": model.engram.state_dict(),
+                "proj_opt": engram_opt.state_dict() if engram_opt else None,
+            },
+            eng_tmp,
+        )
     # config пишем ДО model.pt: model.pt — маркер завершённого чекпоинта,
     # и если процесс убьют между replace'ами, конфиг уже будет на месте
     cfg_tmp = d / "config.json.tmp"
@@ -75,6 +87,8 @@ def save_ckpt(model: QwenMoE, opt: Int8AdamW, ema: EMA | None, tc: TrainConfig,
                    ensure_ascii=False, indent=2)
     )
     os.replace(cfg_tmp, d / "config.json")
+    if model.engram is not None:
+        os.replace(d / "engram.pt.tmp", d / "engram.pt")
     os.replace(tmp, d / "model.pt")
     # ротация. Правила:
     #  * сортируем ЧИСЛЕННО (лексикографический порядок ломается на шагах
@@ -108,14 +122,17 @@ def shutil_rmtree(path: Path) -> None:
 
 
 def load_ckpt(path: str, model: QwenMoE, opt: Int8AdamW | None, ema: EMA | None,
-              rng: random.Random) -> int:
+              rng: random.Random,
+              engram_opt: torch.optim.Optimizer | None = None) -> int:
     state = torch.load(path, map_location="cpu", weights_only=False)
     res = model.load_state_dict(state["model"], strict=False)
     model.router_bias_fp32()
     # router_bias — persistent-буфер, появившийся позже; его отсутствие в
-    # старом чекпоинте допустимо (начнём с нулей). Всё остальное — признак
-    # несовпадения конфигурации модели: тихо оставить случайные веса нельзя.
-    missing = [k for k in res.missing_keys if not k.endswith("router_bias")]
+    # старом чекпоинте допустимо (начнём с нулей). engram-проекции тоже новые:
+    # при подключении таблицы к готовому чекпоинту их можно инициализировать
+    # случайно. Всё остальное — признак несовпадения конфигурации модели.
+    missing = [k for k in res.missing_keys
+               if not k.endswith("router_bias") and "engram_proj" not in k]
     if missing or res.unexpected_keys:
         raise RuntimeError(
             f"чекпоинт {path} не совпадает с моделью: "
@@ -132,7 +149,25 @@ def load_ckpt(path: str, model: QwenMoE, opt: Int8AdamW | None, ema: EMA | None,
         rng.setstate(state["rng_python"])
     except Exception:  # noqa: BLE001
         pass
-    return int(state["step"])
+    step = int(state["step"])
+    # engram-таблица: отдельный файл рядом с model.pt
+    if model.engram is not None:
+        ep = Path(path).parent / "engram.pt"
+        if ep.exists():
+            es = torch.load(ep, map_location="cpu", weights_only=False)
+            model.engram.load_state_dict(es["engram"])
+            if engram_opt is not None and es.get("proj_opt"):
+                try:
+                    engram_opt.load_state_dict(es["proj_opt"])
+                except Exception as e:  # noqa: BLE001
+                    print(f"предупреждение: состояние engram-проекций не "
+                          f"восстановлено: {e}")
+            print(f"engram: таблица загружена из {ep} "
+                  f"({model.engram.n_params/1e9:.2f}B строк)")
+        else:
+            model.engram.attach_step = step
+            print("engram: таблицы в чекпоинте нет — начинаю с новой")
+    return step
 
 
 def latest_ckpt(output_dir: str) -> str | None:
@@ -198,6 +233,17 @@ class Trainer:
         groups = self.model.trainable_groups(tc.weight_decay)
         self.opt = Int8AdamW(groups, lr=tc.lr, betas=tc.betas, eps=tc.eps,
                              weight_decay=tc.weight_decay)
+        # engram: отдельный оптимизатор для проекций (dim -> hidden), сама
+        # таблица обновляется внутри EngramTable.step. exact=True — состояния
+        # во fp32: у проекций значения ~0.02, bf16-состояния Adam их «морозят».
+        proj = self.model.engram_proj_parameters()
+        self.engram_opt = (
+            Int8AdamW(proj, lr=tc.engram_lr, betas=tc.betas, eps=tc.eps,
+                      weight_decay=0.0, exact=True)
+            if proj else None
+        )
+        self._engram_lr = 0.0
+        self.engram_touched = 0
         self.ema = (
             EMA(self.model, tc.ema_decay, offload=tc.ema_offload)
             if tc.use_ema else None
@@ -294,11 +340,18 @@ class Trainer:
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), tc.grad_clip)
             )
         self.opt.step()
+        if self.model.engram is not None:
+            touched = self.model.engram.step(self._engram_lr, eps=tc.engram_eps)
+            self.engram_touched = touched
+        if self.engram_opt is not None:
+            self.engram_opt.step()
         if self.ema is not None and self.step % tc.ema_update_every == 0:
             self.ema.update(self.model)
         # освобождаем ~4 ГиБ градиентов сразу после шага, а не на следующем:
         # иначе они висят во время eval и могут привести к OOM на 16 ГБ
         self.opt.zero_grad(set_to_none=True)
+        if self.engram_opt is not None:
+            self.engram_opt.zero_grad(set_to_none=True)
         ga = tc.gradient_accumulation_steps
         return {
             "loss": total_loss,
@@ -347,6 +400,16 @@ class Trainer:
                 group["lr"] = cosine_lr(
                     self.step - 1, tc.max_steps, tc.warmup_steps, tc.lr, tc.min_lr
                 )
+            if self.model.engram is not None:
+                base = cosine_lr(self.step - 1, tc.max_steps, tc.warmup_steps,
+                                 tc.lr, tc.min_lr)
+                ratio = base / tc.lr if tc.lr > 0 else 0.0
+                seen = max(1, self.step - self.model.engram.attach_step + 1)
+                warm = min(1.0, seen / max(1, tc.engram_warmup_steps))
+                self._engram_lr = tc.engram_lr * ratio * warm
+                if self.engram_opt is not None:
+                    for group in self.engram_opt.param_groups:
+                        group["lr"] = self._engram_lr
             stats = self.train_step()
             self.run_steps += 1
             self.losses_hist.append(stats["loss"])
@@ -398,7 +461,8 @@ class Trainer:
             need_stop = stop_path.exists()
             if self.step % tc.save_interval == 0 or need_stop:
                 p = save_ckpt(self.model, self.opt, self.ema, self.tc,
-                              self.step, self.rng, self.losses_hist)
+                              self.step, self.rng, self.losses_hist,
+                              self.engram_opt)
                 print(f"  чекпоинт -> {p}", flush=True)
             if need_stop:
                 print("STOP-файл найден: сохранился и выхожу", flush=True)
