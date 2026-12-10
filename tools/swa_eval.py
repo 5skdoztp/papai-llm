@@ -66,6 +66,46 @@ def pick_recent(ck: list[Path], n: int, min_gap: int) -> list[Path]:
     return list(reversed(picked))
 
 
+def load_engram(ckpt_dir: Path) -> dict | None:
+    """Таблица engram из чекпоинта (mmap: не тянем инт8-состояния в RAM)."""
+    ep = ckpt_dir / "engram.pt"
+    if not ep.is_file():
+        return None
+    try:
+        # mmap: не тянем в RAM инт8-состояния Adam, они нам не нужны
+        return torch.load(ep, map_location="cpu", weights_only=False,
+                          mmap=True)["engram"]
+    except (RuntimeError, TypeError):  # старый формат без zipfile
+        return torch.load(ep, map_location="cpu", weights_only=False)["engram"]
+
+
+def average_engram(dirs: list[Path]) -> dict:
+    """Среднее engram-таблиц по тем же чекпоинтам, что и SWA весов.
+
+    Таблица — часть модели, поэтому усреднять её нужно вместе с весами,
+    иначе проекции будут от «средних» весов, а lookup — от одного из них.
+    Читаем через mmap и копим чанками: три таблицы 1.6B в fp32 заняли бы
+    ~20 ГБ, а так достаточно ~256 МиБ под временный буфер.
+    """
+    sds = [load_engram(d) for d in dirs]
+    if any(sd is None for sd in sds):
+        raise RuntimeError(f"у чекпоинтов {dirs} нет engram.pt")
+    tables = [sd["table"] for sd in sds]
+    rows, width = tables[0].shape
+    out = torch.empty(rows, width, dtype=tables[0].dtype)
+    chunk = max(1, (256 << 20) // (width * 4))
+    for s in range(0, rows, chunk):
+        e = min(rows, s + chunk)
+        acc = tables[0][s:e].float()
+        for t in tables[1:]:
+            acc += t[s:e]
+        out[s:e] = (acc / len(tables)).to(out.dtype)
+    base = {k: v for k, v in sds[0].items()
+            if k not in ("table", "m_q", "m_s", "l_q", "l_s")}
+    base["table"] = out
+    return base
+
+
 def load_cfg(ckpt_dir: Path) -> ModelConfig:
     raw = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
     known = {f.name for f in fields(ModelConfig)}
@@ -84,9 +124,15 @@ def average_states(paths: list[Path]) -> dict:
     return avg
 
 
-def eval_state(state: dict, cfg: ModelConfig, tokens: np.ndarray, args) -> dict:
+def eval_state(state: dict, cfg: ModelConfig, tokens: np.ndarray, args,
+               engram: dict | None = None) -> dict:
     model = QwenMoE(cfg)
     model.load_state_dict(state)
+    if model.engram is not None:
+        if engram is None:
+            raise RuntimeError("конфиг требует engram-таблицу, но engram.pt не найден")
+        # состояния Adam инференсу не нужны (with_optim=False)
+        model.engram.load_state_dict(engram, with_optim=False)
     model.router_bias_fp32()
     model.to(device=args.device, dtype=_DTYPES[args.dtype])
     model.eval()
@@ -110,15 +156,17 @@ def run_once(args, tokens: np.ndarray) -> int | None:
 
     avg = average_states([p / "model.pt" for p in use])
     cfg = load_cfg(use[-1])
-    res = eval_state(avg, cfg, tokens, args)
+    eng = average_engram(use) if cfg.use_engram else None
+    res = eval_state(avg, cfg, tokens, args, eng)
     line = (f"step {max(steps)}  swa {len(use)}  loss {res['loss']:.4f}  "
             f"ppl {res['ppl']:.2f}  tokens {res['tokens']}  windows {res['windows']}")
-    del avg
+    del avg, eng
 
     if args.compare_raw:
         raw = torch.load(use[-1] / "model.pt", map_location="cpu",
                          weights_only=False)["model"]
-        rres = eval_state(raw, cfg, tokens, args)
+        eng_raw = load_engram(use[-1]) if cfg.use_engram else None
+        rres = eval_state(raw, cfg, tokens, args, eng_raw)
         line += (f"  raw_loss {rres['loss']:.4f}  raw_ppl {rres['ppl']:.2f}")
         del raw
 

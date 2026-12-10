@@ -254,7 +254,10 @@ class EngramTable:
             )
         return sd
 
-    def load_state_dict(self, sd: dict) -> None:
+    def load_state_dict(self, sd: dict, with_optim: bool = True) -> None:
+        """``with_optim=False`` — только таблица (инференсу состояния Adam
+        не нужны: распаковка 1.6B int8 в m/v/p32 стоила бы ~16 ГБ RAM и
+        десятки секунд на каждый запуск generate/perplexity)."""
         if (tuple(sd["orders"]) != self.orders
                 or int(sd["buckets"]) != self.buckets
                 or int(sd["dim"]) != self.dim
@@ -271,7 +274,7 @@ class EngramTable:
                 f"{tuple(sd['table'].shape)} vs {(self.rows, self.width)}"
             )
         self.table.copy_(sd["table"].to(self.table.dtype))
-        if sd.get("m_q") is not None:
+        if with_optim and sd.get("m_q") is not None:
             # p32 в чекпоинт не пишем (слишком большой): восстанавливаем из bf16
             self._p32 = self.table.float()
             self._m = (

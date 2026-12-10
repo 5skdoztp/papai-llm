@@ -58,6 +58,17 @@ def build(model_pt: Path, max_pos: int) -> tuple[QwenMoE, ModelConfig]:
         raise SystemExit(f"{model_pt}: лишние ключи {res.unexpected_keys[:3]}")
     if res.missing_keys:
         raise SystemExit(f"{model_pt}: не хватает {res.missing_keys[:3]}")
+    if model.engram is not None:
+        # без таблицы модель считала бы lookup по случайным эмбеддингам
+        ep = model_pt.parent / "engram.pt"
+        if not ep.is_file():
+            raise SystemExit(f"{model_pt}: нет {ep} (нужна engram-таблица)")
+        try:  # mmap: не тянем в RAM инт8-состояния Adam
+            es = torch.load(ep, map_location="cpu", weights_only=False,
+                            mmap=True)
+        except (RuntimeError, TypeError):
+            es = torch.load(ep, map_location="cpu", weights_only=False)
+        model.engram.load_state_dict(es["engram"], with_optim=False)
     return model, cfg
 
 

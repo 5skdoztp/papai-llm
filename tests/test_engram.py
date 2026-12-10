@@ -5,6 +5,7 @@
 чекпоинта без таблицы, независимость от ``.to()``/``parameters()``/EMA.
 """
 
+import math
 import random
 import sys
 import tempfile
@@ -179,6 +180,19 @@ def test_checkpoint_roundtrip_and_legacy():
                               rtol=0.02, atol=1e-3)
         assert torch.allclose(m2.engram._v.float(), model.engram._v.float(),
                               rtol=0.35, atol=1e-6)
+
+        # инференс (generate/perplexity идут через load_model): таблица
+        # должна загрузиться, но без распаковки состояний Adam — они в
+        # инференсе не нужны и стоили бы ~16 ГБ RAM на 1.6B-таблице
+        from moe_llm.inference import load_model, perplexity
+
+        m_inf, cfg_inf, _ = load_model(p, device="cpu", dtype="float32")
+        assert cfg_inf.use_engram
+        assert torch.equal(m_inf.engram.table, model.engram.table)
+        assert m_inf.engram._p32 is None and m_inf.engram._m is None
+        assert m_inf.engram._v is None
+        pr = perplexity(m_inf, list(range(16)), seq_len=8)
+        assert pr["windows"] > 0 and math.isfinite(pr["loss"]), pr
 
         # старый чекпоинт без engram.pt: таблица начинается с нуля,
         # а EMA без теней engram-проекций не должна падать (они новые)

@@ -87,7 +87,9 @@ def load_model(ckpt: str | Path | None = None, device: str = "cuda",
             f"нет ключей {missing[:5]}, лишние {list(res.unexpected_keys)[:5]}"
         )
 
-    # engram-таблица лежит рядом с model.pt отдельным файлом
+    # engram-таблица лежит рядом с model.pt отдельным файлом.
+    # with_optim=False: для генерации/perplexity p32/m/v не нужны, а их
+    # распаковка из int8 стоила бы ~16 ГБ RAM и десятков секунд.
     if getattr(model, "engram", None) is not None:
         ep = path.parent / "engram.pt"
         if not ep.is_file():
@@ -95,7 +97,7 @@ def load_model(ckpt: str | Path | None = None, device: str = "cuda",
                 f"конфиг требует engram-таблицу, но {ep} отсутствует"
             )
         es = torch.load(ep, map_location="cpu", weights_only=False)
-        model.engram.load_state_dict(es["engram"])
+        model.engram.load_state_dict(es["engram"], with_optim=False)
 
     used_ema = False
     if use_ema and state.get("ema"):
