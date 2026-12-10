@@ -161,7 +161,7 @@ class TrainConfig:
     # хватает на seq 16384, и ~25% compute на токен.
     seq_len: int = 16384
     micro_batch_seqs: int = 1
-    gradient_accumulation_steps: int = 4
+    gradient_accumulation_steps: int = 8
 
     # оптимизация
     optimizer: str = "int8_adamw"
@@ -184,7 +184,7 @@ class TrainConfig:
     warmup_steps: int = 2000      # 131M токенов при 64k/шаг
     # 64k токенов/шаг (8192 x 8). До 54.5k шли по 32k, дальше по 64k:
     # 54.5k*32k + (125k-54.5k)*64k ≈ 6.3B токенов суммарно.
-    max_steps: int = 125_000
+    max_steps: int = 160_000
     seed: int = 1234
 
     # смешанная точность / память
@@ -210,12 +210,12 @@ class TrainConfig:
 
     # журналирование и чекпоинты
     log_interval: int = 20
-    eval_interval: int = 1000
+    eval_interval: int = 500
     # Eval намеренно считаем на 4096: те же окна, что и во всей истории
     # (Random(42) + seq_len), поэтому цифры сравнимы, и вдвое меньше памяти.
     eval_seq_len: int = 4096
     eval_batches: int = 100
-    save_interval: int = 1000     # ~3 ч при 64k/шаг и 6k tok/s
+    save_interval: int = 500     # ~3 ч при 64k/шаг и 6k tok/s
     keep_last: int = 5
     output_dir: str = "runs/qwen38-moe-2b"
     block_size_cache_mb: int = 8192
