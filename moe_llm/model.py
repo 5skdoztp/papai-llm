@@ -442,10 +442,12 @@ class PLELayer(nn.Module):
         key = self.norm_key(self.key_proj(emb))
         query = self.norm_query(x)
         gate = (key * query).sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
-        # signed sqrt + sigmoid, как в Qwen4
+        # signed sqrt + sigmoid, как в Qwen4. Гейт считаем во fp32 (стабильность),
+        # но перед conv возвращаем в dtype модели: иначе PLE-выход fp32 поднимает
+        # весь residual-поток в fp32 и удваивает активации всех следующих слоёв.
         gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
         value = self.value_proj(emb)
-        gated = torch.sigmoid(gate) * value
+        gated = (torch.sigmoid(gate) * value).to(x.dtype)
 
         # causal depthwise conv (dilation = размер n-граммы) с silu
         conv_in = self.norm_conv(gated).transpose(1, 2)
@@ -458,7 +460,7 @@ class PLELayer(nn.Module):
         conv_out = F.silu(conv_out[:, :, :x.shape[1]]).transpose(1, 2)
         out = gated + conv_out
         self._record_contribution(x, out)
-        return out
+        return out.to(x.dtype)
 
     @torch.no_grad()
     def _record_contribution(self, x: Tensor, out: Tensor) -> None:

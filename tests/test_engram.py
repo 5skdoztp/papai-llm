@@ -317,6 +317,15 @@ def test_ple_forward_backward_step():
     assert touched > 0 and 0 < changed <= touched, (touched, changed)
     assert eng._p32 is not None and eng._m is not None
 
+    # PLE не должен поднимать residual-поток в fp32: выход в dtype входа
+    ple = model.layers[cfg.engram_ple_layer].ple
+    ple_bf16 = ple.to(torch.bfloat16)
+    xb = torch.randn(1, 16, cfg.hidden_size, dtype=torch.bfloat16)
+    eb = torch.randn(1, 16, cfg.hidden_size, dtype=torch.bfloat16)
+    yb = ple_bf16(xb, eb)
+    assert yb.dtype == torch.bfloat16, f"PLE вернул {yb.dtype}, ожидался bf16"
+    ple.to(torch.float32)
+
     # вклад PLE виден и конечен
     contrib = model.pop_ple_contribution()
     assert contrib is not None and math.isfinite(contrib) and contrib > 0

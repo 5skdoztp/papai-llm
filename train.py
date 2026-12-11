@@ -36,6 +36,9 @@ def main():
     ap.add_argument("--mb", type=int, default=None, help="micro-batch (посл. в батче)")
     ap.add_argument("--moe-expert-chunk", type=int, default=None,
                     help="переопределить moe_expert_chunk (память/скорость)")
+    ap.add_argument("--offload-activations", action="store_true", default=None,
+                    help="складывать сохранённые активации checkpoint-сегментов "
+                         "в CPU RAM (экономит ~0.5 ГиБ VRAM на seq 16384)")
     ap.add_argument("--no-fla", action="store_true", help="отключить Triton-ядро fla")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--resume", action="store_true")
@@ -76,6 +79,8 @@ def main():
         tc.micro_batch_seqs = args.mb
     if args.moe_expert_chunk:
         mc.moe_expert_chunk = args.moe_expert_chunk
+    if args.offload_activations:
+        tc.offload_activations = True
     if args.no_fla:
         import moe_llm.gated_delta as _gd
 
