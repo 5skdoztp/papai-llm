@@ -39,6 +39,15 @@ def _ckpt_step(p: Path) -> int | None:
         return None
 
 
+def _is_engram_key(name: str) -> bool:
+    """Ключи engram/PLE, которые могут отсутствовать/лишними при смене arch."""
+    return (
+        "engram_proj" in name
+        or ".ple." in name
+        or name.startswith("ple.")
+    )
+
+
 def _ckpt_key(p: Path) -> tuple[int, str]:
     """Численный порядок; при равном шаге — по имени (детерминированно).
 
@@ -132,11 +141,12 @@ def load_ckpt(path: str, model: QwenMoE, opt: Int8AdamW | None, ema: EMA | None,
     # при подключении таблицы к готовому чекпоинту их можно инициализировать
     # случайно. Всё остальное — признак несовпадения конфигурации модели.
     missing = [k for k in res.missing_keys
-               if not k.endswith("router_bias") and "engram_proj" not in k]
-    if missing or res.unexpected_keys:
+               if not k.endswith("router_bias") and not _is_engram_key(k)]
+    unexpected = [k for k in res.unexpected_keys if not _is_engram_key(k)]
+    if missing or unexpected:
         raise RuntimeError(
             f"чекпоинт {path} не совпадает с моделью: "
-            f"нет ключей {missing[:5]}, лишние {list(res.unexpected_keys)[:5]}"
+            f"нет ключей {missing[:5]}, лишние {unexpected[:5]}"
         )
     if opt is not None and state.get("optimizer"):
         try:
@@ -155,15 +165,23 @@ def load_ckpt(path: str, model: QwenMoE, opt: Int8AdamW | None, ema: EMA | None,
         ep = Path(path).parent / "engram.pt"
         if ep.exists():
             es = torch.load(ep, map_location="cpu", weights_only=False)
-            model.engram.load_state_dict(es["engram"])
-            if engram_opt is not None and es.get("proj_opt"):
-                try:
-                    engram_opt.load_state_dict(es["proj_opt"])
-                except Exception as e:  # noqa: BLE001
-                    print(f"предупреждение: состояние engram-проекций не "
-                          f"восстановлено: {e}")
-            print(f"engram: таблица загружена из {ep} "
-                  f"({model.engram.n_params/1e9:.2f}B строк)")
+            sd_arch = str(es["engram"].get("arch", "add")).lower()
+            if sd_arch != model.engram.arch:
+                # смена архитектуры (attach PLE к add-чекпоинту и наоборот):
+                # таблицу и её проекции начинаем с нуля, веса остова грузим
+                model.engram.attach_step = step
+                print(f"engram: таблица {sd_arch} не подходит модели "
+                      f"{model.engram.arch} — начинаю с новой")
+            else:
+                model.engram.load_state_dict(es["engram"])
+                if engram_opt is not None and es.get("proj_opt"):
+                    try:
+                        engram_opt.load_state_dict(es["proj_opt"])
+                    except Exception as e:  # noqa: BLE001
+                        print(f"предупреждение: состояние engram-проекций не "
+                              f"восстановлено: {e}")
+                print(f"engram: таблица загружена из {ep} "
+                      f"({model.engram.n_params/1e9:.2f}B строк)")
         else:
             model.engram.attach_step = step
             print("engram: таблицы в чекпоинте нет — начинаю с новой")
@@ -430,12 +448,15 @@ class Trainer:
                 agc = ""
                 if cl is not None:
                     agc = f"  agc {cl['clipped']}  mx {cl['max_ratio']:.4f}"
+                eng = self.model.pop_ple_contribution()
+                eng_s = f"  eng {eng*100:.2f}%" if eng is not None else ""
                 print(
                     f"step {self.step:>7}/{tc.max_steps}  loss {stats['loss']:.4f}  "
                     f"lr {lr:.2e}  tok/s {tps/1000:.1f}k  load_ent {ent:.3f}  "
                     f"drop {stats['drop']*100:.1f}%  "
                     f"ce {stats['ce']:.4f}  aux {stats['aux']:.4f}  "
-                    f"mtp {stats['mtp']:.4f}  gn {stats['grad_norm']:.2f}{agc}{mem}",
+                    f"mtp {stats['mtp']:.4f}  gn {stats['grad_norm']:.2f}{agc}"
+                    f"{eng_s}{mem}",
                     flush=True,
                 )
                 if (cl is not None and tc.agc_log_spike > 0

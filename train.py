@@ -45,6 +45,10 @@ def main():
                     help="включить engram/PLE-таблицу (n-граммы в RAM); "
                          "нужно указывать при каждом resume, пока флаг не "
                          "попадёт в config.json чекпоинта")
+    ap.add_argument("--engram-arch", choices=("add", "ple"), default=None,
+                    help="архитектура таблицы: add (старый engram) или ple "
+                         "(Qwen4 PLE); включает --engram и переопределяет "
+                         "архитектуру из config.json чекпоинта")
     ap.add_argument("--reset-ema", action="store_true",
                     help="при resume пересоздать EMA из текущих весов модели "
                          "(нужно после смены ema_decay)")
@@ -74,14 +78,42 @@ def main():
         _gd._USE_FLA = False
     if args.no_ema:
         tc.use_ema = False
-    if args.engram:
-        mc.use_engram = True
     if args.train_manifest:
         tc.train_manifest = args.train_manifest
     if args.eval_manifest:
         tc.eval_manifest = args.eval_manifest
     if args.output_dir:
         tc.output_dir = args.output_dir
+
+    # При resume берём engram-геометрию из config.json чекпоинта: иначе
+    # новый PLE-прогон после рестарта соберётся с другими модулями/головами
+    # и таблица не загрузится. Явные CLI-флаги ниже имеют приоритет.
+    if args.resume or args.resume_from:
+        ckpt = args.resume_from or latest_ckpt(tc.output_dir)
+        if ckpt:
+            cfg_path = Path(ckpt)
+            if cfg_path.is_dir():
+                cfg_path = cfg_path / "config.json"
+            else:
+                cfg_path = cfg_path.parent / "config.json"
+            if cfg_path.is_file():
+                import json
+
+                raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+                saved = raw.get("model", {})
+                engram_fields = (
+                    "use_engram", "engram_arch", "engram_orders",
+                    "engram_buckets", "engram_dim", "engram_ple_layer",
+                    "engram_heads_per_order", "engram_head_bucket",
+                    "engram_conv_kernel", "engram_eos_token_id", "engram_seed",
+                )
+                for k in engram_fields:
+                    if k in saved:
+                        setattr(mc, k, saved[k])
+    if args.engram or args.engram_arch:
+        mc.use_engram = True
+    if args.engram_arch:
+        mc.engram_arch = args.engram_arch
     mc.validate()
 
     c = estimate_counts(mc)
@@ -98,12 +130,24 @@ def main():
     else:
         print("EMA: выключена")
     if mc.use_engram:
-        print(
-            f"engram: orders {mc.engram_orders}, buckets {mc.engram_buckets}, "
-            f"dim {mc.engram_dim} -> таблица {c['engram_table']/1e9:.2f}B "
-            f"в RAM (~{c['engram_table']*12/1e9:.1f} ГБ с состояниями Adam), "
-            f"LR {tc.engram_lr:.1e}"
-        )
+        if mc.engram_arch == "ple":
+            print(
+                f"PLE: layer {mc.engram_ple_layer}, orders {mc.engram_orders}, "
+                f"{mc.engram_heads_per_order} голов/порядок "
+                f"({mc.engram_ngram_heads} голов x {mc.engram_ple_head_dim}), "
+                f"prime-база {mc.engram_head_bucket} -> таблица "
+                f"{c['engram_table']/1e9:.2f}B в RAM "
+                f"(~{c['engram_table']*12/1e9:.1f} ГБ с состояниями Adam), "
+                f"conv k{mc.engram_conv_kernel}/d{max(mc.engram_orders)}, "
+                f"LR {tc.engram_lr:.1e}"
+            )
+        else:
+            print(
+                f"engram: orders {mc.engram_orders}, buckets {mc.engram_buckets}, "
+                f"dim {mc.engram_dim} -> таблица {c['engram_table']/1e9:.2f}B "
+                f"в RAM (~{c['engram_table']*12/1e9:.1f} ГБ с состояниями Adam), "
+                f"LR {tc.engram_lr:.1e}"
+            )
 
     tr = Trainer(mc, tc, device=args.device)
     if args.resume or args.resume_from:

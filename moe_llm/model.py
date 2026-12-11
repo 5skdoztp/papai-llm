@@ -18,8 +18,17 @@ from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
 from .config import ModelConfig
-from .engram import EngramTable
+from .engram import EngramTable, ple_head_vocab_sizes
 from .gated_delta import chunk_gated_delta
+
+
+def _is_engram_param(name: str) -> bool:
+    """Параметры engram/PLE: их тренирует engram_opt, а не основной Adam."""
+    return (
+        "engram_proj" in name
+        or ".ple." in name
+        or name.startswith("ple.")
+    )
 
 
 class RMSNorm(nn.Module):
@@ -395,6 +404,89 @@ class MoEBlock(nn.Module):
         }
 
 
+class PLELayer(nn.Module):
+    """Qwen4 PLE: n-граммная таблица -> гейт по residual -> dilated conv.
+
+    Таблица (в CPU RAM) даёт вектор ``emb`` размера ``hidden_size``
+    (``ngram_heads`` голов по ``head_dim``). Дальше ровно как в Qwen4:
+    нормированный key из emb и query из residual дают скалярный гейт на
+    голову, ``sigmoid`` гейта умножает общий ``value``, а dilated depthwise
+    conv добавляет локальный лексический контекст. Conv инициализирован
+    нулями, поэтому в начале обучения слой не ломает residual-поток.
+    """
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.hidden_size = cfg.hidden_size
+        # ple_embed_dim = ngram_heads * head_dim == hidden_size (см. validate)
+        self.ple_embed_dim = cfg.engram_ngram_heads * cfg.engram_ple_head_dim
+        self.conv_kernel = int(cfg.engram_conv_kernel)
+        self.conv_dilation = max(cfg.engram_orders)
+        self.key_proj = nn.Linear(self.ple_embed_dim, self.hidden_size, bias=False)
+        self.value_proj = nn.Linear(self.ple_embed_dim, self.hidden_size, bias=False)
+        self.norm_key = RMSNorm(self.hidden_size, cfg.rms_norm_eps)
+        self.norm_query = RMSNorm(self.hidden_size, cfg.rms_norm_eps)
+        self.norm_conv = RMSNorm(self.hidden_size, cfg.rms_norm_eps)
+        self.conv1d = nn.Conv1d(
+            self.hidden_size, self.hidden_size,
+            kernel_size=self.conv_kernel, groups=self.hidden_size,
+            dilation=self.conv_dilation, bias=False,
+        )
+        nn.init.zeros_(self.conv1d.weight)
+        # диагностика вклада: накапливаем rms(out)/rms(x) без .item() в шаге
+        self._contrib_acc: Tensor | None = None
+        self._contrib_n = 0
+
+    def forward(self, x: Tensor, emb: Tensor) -> Tensor:
+        emb = emb.to(x.dtype)
+        key = self.norm_key(self.key_proj(emb))
+        query = self.norm_query(x)
+        gate = (key * query).sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
+        # signed sqrt + sigmoid, как в Qwen4
+        gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+        value = self.value_proj(emb)
+        gated = torch.sigmoid(gate) * value
+
+        # causal depthwise conv (dilation = размер n-граммы) с silu
+        conv_in = self.norm_conv(gated).transpose(1, 2)
+        pad = (self.conv_kernel - 1) * self.conv_dilation
+        conv_in = F.pad(conv_in, (pad, 0))
+        conv_out = F.conv1d(
+            conv_in, self.conv1d.weight, None,
+            dilation=self.conv_dilation, groups=self.hidden_size,
+        )
+        conv_out = F.silu(conv_out[:, :, :x.shape[1]]).transpose(1, 2)
+        out = gated + conv_out
+        self._record_contribution(x, out)
+        return out
+
+    @torch.no_grad()
+    def _record_contribution(self, x: Tensor, out: Tensor) -> None:
+        """rms(delta)/rms(x) на подвыборке: дешёвая метрика реального вклада."""
+        if not self.training:
+            return
+        n = min(4096, x.shape[0] * x.shape[1])
+        xs = x.detach().reshape(-1, self.hidden_size)[:n].float()
+        os_ = out.detach().reshape(-1, self.hidden_size)[:n].float()
+        rx = xs.pow(2).mean().sqrt().clamp_min(1e-8)
+        ro = os_.pow(2).mean().sqrt()
+        ratio = (ro / rx).detach()
+        self._contrib_acc = (
+            ratio if self._contrib_acc is None else self._contrib_acc + ratio
+        )
+        self._contrib_n += 1
+
+    @torch.no_grad()
+    def pop_contribution(self) -> float | None:
+        """Средний вклад с прошлого вызова (для строки лога)."""
+        if self._contrib_n == 0:
+            return None
+        value = float(self._contrib_acc.item()) / self._contrib_n
+        self._contrib_acc = None
+        self._contrib_n = 0
+        return value
+
+
 class DecoderLayer(nn.Module):
     def __init__(self, cfg: ModelConfig, layer_id: int):
         super().__init__()
@@ -405,15 +497,21 @@ class DecoderLayer(nn.Module):
         self.moe = MoEBlock(cfg)
         self.input_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.post_attn_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
-        # engram подмешивается в residual-поток перед блоком; проекция
-        # (dim -> hidden) — обычный Parameter, но основной оптимизатор её
-        # не трогает: у engram своя группа (см. trainable_groups).
+        # старый engram: проекция (dim -> hidden) в residual-поток перед
+        # блоком. PLE (arch="ple") устроен иначе и живёт в self.ple.
         self.engram_proj = (
             nn.Linear(cfg.engram_dim, cfg.hidden_size, bias=False)
-            if cfg.use_engram else None
+            if cfg.use_engram and cfg.engram_arch == "add" else None
+        )
+        self.ple = (
+            PLELayer(cfg)
+            if cfg.use_engram and cfg.engram_arch == "ple"
+            and layer_id == cfg.engram_ple_layer else None
         )
 
-    def forward(self, x, positions, mask=None, engram=None):
+    def forward(self, x, positions, mask=None, engram=None, ple_emb=None):
+        if self.ple is not None and ple_emb is not None:
+            x = x + self.ple(x, ple_emb)
         if engram is not None:
             x = x + self.engram_proj(engram.to(x.dtype))
         h = self.input_norm(x)
@@ -507,6 +605,11 @@ class QwenMoE(nn.Module):
         for p in self.parameters():
             if p.dim() >= 2:
                 nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * cfg.num_hidden_layers))
+        # PLE conv должен стартовать нулевым (Qwen4): общий re-init выше
+        # трогает все dim>=2, поэтому возвращаем нули точечно.
+        for layer in self.layers:
+            if getattr(layer, "ple", None) is not None:
+                nn.init.zeros_(layer.ple.conv1d.weight)
 
     def _init(self, m: nn.Module) -> None:
         if isinstance(m, nn.Linear):
@@ -541,14 +644,20 @@ class QwenMoE(nn.Module):
         mask = None
         x = self.embed_tokens(input_ids)
         # список по слоям, а не общий (B,T,L,D): меньше пик на GPU
-        engs = self.engram.layer_slices(input_ids) if self.engram is not None else None
+        if self.engram is not None and cfg.engram_arch == "ple":
+            ple_emb = self.engram(input_ids)
+            engs = None
+        else:
+            ple_emb = None
+            engs = self.engram.layer_slices(input_ids) if self.engram is not None else None
         losses: dict[str, Tensor] = {}
         loads: list[Tensor] = []
         drops: list[Tensor] = []
         aux_losses: list[Tensor] = []
         for i, layer in enumerate(self.layers):
             x, aux = layer(x, positions, mask,
-                           None if engs is None else engs[i])
+                           None if engs is None else engs[i],
+                           ple_emb if i == cfg.engram_ple_layer else None)
             loads.append(aux["load"])
             drops.append(aux["dropped"])
             aux_losses.append(aux["aux_loss"])
@@ -610,13 +719,13 @@ class QwenMoE(nn.Module):
     def trainable_groups(self, weight_decay: float):
         """No-decay: norm/conv-весы, A_log, bias'ы; остальное — с decay.
 
-        Параметры engram-проекций исключены: у них свой оптимизатор (таблица
+        Параметры engram/PLE исключены: у них свой оптимизатор (таблица
         стартует с нуля посреди прогона), а состав основной группы должен
         совпадать со старыми чекпоинтами, иначе не загрузится состояние Adam.
         """
         decay, nodecay = [], []
         for name, p in self.named_parameters():
-            if not p.requires_grad or "engram_proj" in name:
+            if not p.requires_grad or _is_engram_param(name):
                 continue
             if p.dim() <= 1 or "A_log" in name or "bias" in name or "router" in name:
                 nodecay.append(p)
@@ -628,10 +737,28 @@ class QwenMoE(nn.Module):
         ]
 
     def engram_proj_parameters(self) -> list[nn.Parameter]:
+        """Параметры engram/PLE, которые тренирует отдельный engram_opt.
+
+        Это engram-проекции старого ``add``-режима или весь PLE-слой
+        (key/value/norms/conv); таблица сюда не входит — её обновляет
+        ``EngramTable.step``.
+        """
         if self.engram is None:
             return []
-        return [layer.engram_proj.weight for layer in self.layers
-                if getattr(layer, "engram_proj", None) is not None]
+        params: list[nn.Parameter] = []
+        for layer in self.layers:
+            if getattr(layer, "engram_proj", None) is not None:
+                params.append(layer.engram_proj.weight)
+            if getattr(layer, "ple", None) is not None:
+                params.extend(layer.ple.parameters())
+        return params
+
+    def pop_ple_contribution(self) -> float | None:
+        """rms(PLE-выход)/rms(residual) на PLE-слое (None без PLE)."""
+        for layer in self.layers:
+            if getattr(layer, "ple", None) is not None:
+                return layer.ple.pop_contribution()
+        return None
 
 
 # ------------------------------------------------------------------
@@ -677,14 +804,20 @@ def estimate_counts(cfg: ModelConfig) -> dict:
 
     norms_per_layer = 2 * H
     final_norm = H
-    engram_proj = (
-        cfg.num_hidden_layers * H * cfg.engram_dim if cfg.use_engram else 0
-    )
-    engram_table = (
-        len(cfg.engram_orders) * cfg.engram_buckets
-        * cfg.num_hidden_layers * cfg.engram_dim
-        if cfg.use_engram else 0
-    )
+    if not cfg.use_engram:
+        engram_proj = 0
+        engram_table = 0
+    elif cfg.engram_arch == "add":
+        engram_proj = cfg.num_hidden_layers * H * cfg.engram_dim
+        engram_table = (
+            len(cfg.engram_orders) * cfg.engram_buckets
+            * cfg.num_hidden_layers * cfg.engram_dim
+        )
+    else:  # ple
+        head_dim = cfg.engram_ple_head_dim
+        # key_proj + value_proj (heads*head_dim == H) + 3 нормы + depthwise conv
+        engram_proj = 2 * H * H + 3 * H + H * cfg.engram_conv_kernel
+        engram_table = sum(ple_head_vocab_sizes(cfg)) * head_dim
     total = (
         cfg.vocab_size * H
         + cfg.n_attn_layers * attn(False)

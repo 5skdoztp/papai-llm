@@ -16,7 +16,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch
 
 from moe_llm.config import ModelConfig, TrainConfig
-from moe_llm.engram import EngramTable, ngram_ids
+from moe_llm.engram import (
+    EngramTable, ngram_ids, ngram_ids_ple, ple_head_vocab_sizes,
+)
 from moe_llm.model import QwenMoE, estimate_counts
 from moe_llm.optimizer import EMA, Int8AdamW
 from moe_llm.trainer import load_ckpt, save_ckpt
@@ -45,6 +47,36 @@ def tiny_config(use_engram: bool = True) -> ModelConfig:
         engram_orders=(2, 3),
         engram_buckets=64,
         engram_dim=8,
+    )
+
+
+def tiny_ple_config() -> ModelConfig:
+    return ModelConfig(
+        vocab_size=256,
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        num_linear_value_heads=2,
+        linear_value_head_dim=32,
+        linear_layers_ratio=2,
+        num_experts=4,
+        num_experts_per_tok=2,
+        router_top_k=2,
+        num_shared_experts=1,
+        moe_intermediate_size=32,
+        shared_intermediate_size=64,
+        num_mtp_layers=0,
+        max_position_embeddings=128,
+        use_engram=True,
+        engram_arch="ple",
+        engram_orders=(2, 3),
+        engram_heads_per_order=8,   # 16 голов x 4 = hidden 64
+        engram_head_bucket=32,
+        engram_conv_kernel=4,
+        engram_ple_layer=1,
+        engram_eos_token_id=2,
     )
 
 
@@ -216,11 +248,162 @@ def test_checkpoint_roundtrip_and_legacy():
     print("OK: чекпоинт engram.pt и загрузка старого чекпоинта без таблицы")
 
 
+def test_ple_hash():
+    cfg = tiny_ple_config()
+    cfg.validate()
+    sizes = ple_head_vocab_sizes(cfg)
+    assert len(sizes) == cfg.engram_ngram_heads
+    offsets = []
+    total = 0
+    for s in sizes:
+        offsets.append(total)
+        total += s
+    primes = torch.tensor(sizes)
+    offs = torch.tensor(offsets)
+    mult = [1234567890123 + i for i in range(max(cfg.engram_orders))]
+
+    torch.manual_seed(0)
+    ids = torch.randint(0, 256, (2, 40))
+    a = ngram_ids_ple(ids, 2, primes[:8], offs[:8], mult, cfg.engram_eos_token_id)
+    b = ngram_ids_ple(ids, 2, primes[:8], offs[:8], mult, cfg.engram_eos_token_id)
+    assert torch.equal(a, b), "PLE-хэш должен быть детерминированным"
+    assert a.shape == (2, 40, 8)
+    for h in range(8):
+        assert int(a[..., h].min()) >= int(offs[h])
+        assert int(a[..., h].max()) < int(offs[h] + primes[h])
+
+    # причинность: изменение последнего токена не меняет прошлые позиции
+    x = torch.randint(0, 256, (1, 40))
+    y = x.clone()
+    y[0, -1] = (int(y[0, -1]) + 1) % 256
+    hx = ngram_ids_ple(x, 3, primes[:8], offs[:8], mult, 2)
+    hy = ngram_ids_ple(y, 3, primes[:8], offs[:8], mult, 2)
+    assert torch.equal(hx[:, :-1], hy[:, :-1]), "PLE-хэш смотрит в будущее"
+
+    # EOS-сброс: после </s> контекст не склеивает документы
+    e = torch.tensor([[10, 11, 2, 12, 13]])
+    a = ngram_ids_ple(e, 2, primes[:8], offs[:8], mult, 2)
+    e2 = e.clone()
+    e2[0, :2] = torch.tensor([99, 98])
+    b = ngram_ids_ple(e2, 2, primes[:8], offs[:8], mult, 2)
+    assert torch.equal(a[:, 3:], b[:, 3:]), "n-грамма перешла через EOS"
+    assert not torch.equal(a[:, 1:2], b[:, 1:2]), "проверка EOS-сброса вырождена"
+    print("OK: PLE-хэш детерминирован, в диапазоне, причинен и сбрасывается на EOS")
+
+
+def test_ple_forward_backward_step():
+    cfg = tiny_ple_config()
+    cfg.validate()
+    torch.manual_seed(0)
+    model = QwenMoE(cfg)
+    assert sum(p.numel() for p in model.parameters()) == estimate_counts(cfg)["total"]
+    eng = model.engram
+    assert eng.arch == "ple"
+    assert eng.table.shape == (eng.rows, cfg.engram_ple_head_dim)
+    assert eng.output_dim == cfg.hidden_size
+    assert torch.count_nonzero(model.layers[1].ple.conv1d.weight) == 0, \
+        "PLE conv должен инициализироваться нулями"
+    assert not any(".table" in n for n, _ in model.named_parameters())
+
+    x = torch.randint(0, 256, (1, 48))
+    y = torch.randint(0, 256, (1, 48))
+    before = eng.table.clone()
+    out = model(x, labels=y)
+    out["loss"].backward()
+    assert eng._grad is not None
+    assert torch.equal(eng.table, before), "forward не должен менять таблицу"
+    touched = eng.step(1e-3)
+    changed = int((before != eng.table).any(dim=1).sum())
+    assert touched > 0 and 0 < changed <= touched, (touched, changed)
+    assert eng._p32 is not None and eng._m is not None
+
+    # вклад PLE виден и конечен
+    contrib = model.pop_ple_contribution()
+    assert contrib is not None and math.isfinite(contrib) and contrib > 0
+    assert model.pop_ple_contribution() is None  # сбросился
+
+    # PLE-параметры не в основном оптимизаторе, а в engram_opt
+    groups = model.trainable_groups(0.1)
+    assert all(".ple." not in _name_of(model, p)
+               for g in groups for p in g["params"])
+    ple_params = model.engram_proj_parameters()
+    assert any(".ple." in _name_of(model, p) for p in ple_params)
+    print("OK: PLE forward/backward/step, вклад и отдельная группа параметров")
+
+
+def test_ple_checkpoint_roundtrip():
+    cfg = tiny_ple_config()
+    cfg.validate()
+    torch.manual_seed(0)
+    model = QwenMoE(cfg)
+    opt = Int8AdamW(model.trainable_groups(0.1), lr=1e-3)
+    eopt = Int8AdamW(model.engram_proj_parameters(), lr=5e-4,
+                     weight_decay=0.0, exact=True)
+    ema = EMA(model, 0.99)
+    rng = random.Random(1)
+    x = torch.randint(0, 256, (1, 32))
+    for _ in range(2):
+        model.zero_grad(set_to_none=True)
+        eopt.zero_grad(set_to_none=True)
+        out = model(x, labels=x)
+        out["loss"].backward()
+        opt.step()
+        model.engram.step(1e-3)
+        eopt.step()
+
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        tc = TrainConfig(output_dir=str(td), keep_last=2, use_ema=True)
+        p = save_ckpt(model, opt, ema, tc, 7, rng, [3.0], eopt)
+        import json
+        saved = json.loads((p / "config.json").read_text())["model"]
+        assert saved["engram_arch"] == "ple"
+
+        torch.manual_seed(99)
+        m2 = QwenMoE(cfg)
+        o2 = Int8AdamW(m2.trainable_groups(0.1), lr=1e-3)
+        e2 = Int8AdamW(m2.engram_proj_parameters(), lr=5e-4,
+                       weight_decay=0.0, exact=True)
+        step = load_ckpt(str(p / "model.pt"), m2, o2, None, random.Random(0), e2)
+        assert step == 7
+        assert torch.equal(m2.engram.table, model.engram.table)
+        assert m2.engram.opt_steps == model.engram.opt_steps
+
+        from moe_llm.inference import load_model, perplexity
+        m_inf, cfg_inf, _ = load_model(p, device="cpu", dtype="float32")
+        assert cfg_inf.engram_arch == "ple"
+        assert torch.equal(m_inf.engram.table, model.engram.table)
+        assert m_inf.engram._p32 is None
+        pr = perplexity(m_inf, list(range(16)), seq_len=8)
+        assert pr["windows"] > 0 and math.isfinite(pr["loss"]), pr
+
+        # attach PLE к add-чекпоинту: форма не та -> таблица с нуля,
+        # но веса остова грузятся
+        add = tiny_config()
+        torch.manual_seed(3)
+        m_add = QwenMoE(add)
+        o_add = Int8AdamW(m_add.trainable_groups(0.1), lr=1e-3)
+        p_add = save_ckpt(m_add, o_add, None,
+                          TrainConfig(output_dir=str(td), keep_last=2), 9,
+                          random.Random(0), [3.0])
+        m_att = QwenMoE(cfg)
+        o_att = Int8AdamW(m_att.trainable_groups(0.1), lr=1e-3)
+        e_att = Int8AdamW(m_att.engram_proj_parameters(), lr=5e-4,
+                          weight_decay=0.0, exact=True)
+        step = load_ckpt(str(p_add / "model.pt"), m_att, o_att, None,
+                         random.Random(0), e_att)
+        assert step == 9 and m_att.engram.attach_step == 9
+    print("OK: PLE-чекпоинт, инференс и attach к add-чекпоинту")
+
+
 def main():
     test_hash()
     test_forward_backward_step()
     test_ema_ignores_table()
     test_checkpoint_roundtrip_and_legacy()
+    test_ple_hash()
+    test_ple_forward_backward_step()
+    test_ple_checkpoint_roundtrip()
     print("ALL OK: engram")
 
 

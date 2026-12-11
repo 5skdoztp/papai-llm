@@ -92,8 +92,15 @@ class ModelConfig:
     # use_engram по умолчанию False: старые чекпоинты не содержат таблицы,
     # включается флагом `train.py --engram` (или полем в config.json).
     use_engram: bool = False
+    # Архитектура таблицы:
+    #   "add" — старый engram: на каждый слой свой вектор, прибавляется к
+    #           residual через engram_proj (совместимость с текущими прогонами);
+    #   "ple" — Qwen4 PLE: один слой, 8 голов на порядок n-граммы, общий
+    #           key/value-гейт и dilated depthwise conv (см. engram.py).
+    engram_arch: str = "add"
     # порядки n-грамм (2 = биграммы, 3 = триграммы); каждый — свой блок строк
     engram_orders: tuple[int, ...] = (2, 3)
+    # --- старый engram ("add") ---
     # строк на порядок (степень двойки). 2^19 x 2 порядка x 12 слоёв x 128 =
     # ~1.6B параметров. Дальше увеличивать смысла мало: на шаг и так трогается
     # почти весь батч n-грамм (~232k строк), т.е. скорость уже не падает, но
@@ -103,6 +110,24 @@ class ModelConfig:
     # микробатч (12 слоёв x B*T*128 bf16); 256 стоил бы +130 МиБ пика и не
     # влезал в 16 ГиБ вместе с моделью. Ёмкость добираем числом строк.
     engram_dim: int = 128
+    # --- PLE ("ple") ---
+    # 0-based индекс слоя, в который входит PLE (Qwen4: ple_layer_ids=[2] —
+    # их второй слой, у нас слой 1). Один слой: абляция Qwen4 показала, что
+    # больше слоёв не даёт выигрыша.
+    engram_ple_layer: int = 1
+    # голов на каждый порядок n-граммы. У каждой головы свой простой модуль
+    # (prime) и свой блок строк таблицы — так коллизии хэшей не складываются.
+    engram_heads_per_order: int = 8
+    # база для простых модулей: голова h получает (h+1)-е простое после
+    # 2^20-1. 16 голов x ~2^20 строк x 96 dim = ~1.6B параметров.
+    engram_head_bucket: int = 1 << 20
+    # dilated depthwise conv: kernel 4, dilation = max(engram_orders) (=3).
+    engram_conv_kernel: int = 4
+    # EOS: n-граммы не переходят через границу документа (как в Qwen4
+    # `_shift_right_ignore_eos`); для нашего корпуса </s> = 2.
+    engram_eos_token_id: int = 2
+    # seed для splitmix64-множителей хэша (не путать с TrainConfig.seed).
+    engram_seed: int = 42
 
     # -------- dropout (препринт: держим нулевым) --------
     hidden_dropout: float = 0.0
@@ -128,6 +153,16 @@ class ModelConfig:
     def n_linear_layers(self) -> int:
         return self.num_hidden_layers - self.n_attn_layers
 
+    @property
+    def engram_ngram_heads(self) -> int:
+        """Число голов PLE: heads_per_order на каждый порядок n-граммы."""
+        return len(self.engram_orders) * self.engram_heads_per_order
+
+    @property
+    def engram_ple_head_dim(self) -> int:
+        """Размер вектора одной головы PLE (hidden / число голов)."""
+        return self.hidden_size // self.engram_ngram_heads
+
     def is_linear_layer(self, i: int) -> bool:
         """Слой i — линейное внимание (кроме нулевого, как в Qwen3-Next)."""
         return i % self.linear_layers_ratio != 0
@@ -149,6 +184,7 @@ class ModelConfig:
     def __post_init__(self) -> None:
         # из config.json кортеж приходит списком
         self.engram_orders = tuple(int(o) for o in self.engram_orders)
+        self.engram_arch = str(self.engram_arch).lower()
 
     def validate(self) -> None:
         if self.router_top_k != self.num_experts_per_tok:
@@ -164,16 +200,45 @@ class ModelConfig:
             )
         if self.num_experts_per_tok > self.num_experts:
             raise ValueError("num_experts_per_tok > num_experts")
+        if self.engram_arch not in ("add", "ple"):
+            raise ValueError(
+                f"engram_arch должен быть 'add' или 'ple', получено "
+                f"{self.engram_arch!r}"
+            )
         if self.use_engram:
             if not self.engram_orders or min(self.engram_orders) < 2:
                 raise ValueError("engram_orders должны быть >= 2")
             if max(self.engram_orders) > 8:
                 raise ValueError("engram_orders: слишком длинные n-граммы (> 8)")
-            b = int(self.engram_buckets)
-            if b <= 0 or b & (b - 1):
-                raise ValueError("engram_buckets должна быть степенью двойки")
-            if self.engram_dim <= 0:
-                raise ValueError("engram_dim должен быть > 0")
+            if tuple(self.engram_orders) != tuple(sorted(set(self.engram_orders))):
+                raise ValueError("engram_orders должны быть отсортированы без повторов")
+            if self.engram_arch == "add":
+                b = int(self.engram_buckets)
+                if b <= 0 or b & (b - 1):
+                    raise ValueError("engram_buckets должна быть степенью двойки")
+                if self.engram_dim <= 0:
+                    raise ValueError("engram_dim должен быть > 0")
+            else:  # ple
+                if self.engram_heads_per_order < 1:
+                    raise ValueError("engram_heads_per_order должен быть >= 1")
+                if self.engram_head_bucket < 16:
+                    raise ValueError("engram_head_bucket должен быть >= 16")
+                if not 0 <= self.engram_ple_layer < self.num_hidden_layers:
+                    raise ValueError(
+                        f"engram_ple_layer={self.engram_ple_layer} вне "
+                        f"диапазона 0..{self.num_hidden_layers - 1}"
+                    )
+                if self.hidden_size % self.engram_ngram_heads:
+                    raise ValueError(
+                        f"hidden_size ({self.hidden_size}) должен делиться на "
+                        f"число голов PLE ({self.engram_ngram_heads} = "
+                        f"{len(self.engram_orders)} порядков x "
+                        f"{self.engram_heads_per_order} голов)"
+                    )
+                if self.engram_conv_kernel < 1:
+                    raise ValueError("engram_conv_kernel должен быть >= 1")
+                if not 0 <= self.engram_eos_token_id < self.vocab_size:
+                    raise ValueError("engram_eos_token_id вне словаря")
 
     def assert_consistent(self) -> None:  # обратная совместимость старых вызовов
         self.validate()

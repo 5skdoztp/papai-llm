@@ -29,6 +29,15 @@ _DTYPES = {
 }
 
 
+def _is_engram_key(name: str) -> bool:
+    """Ключи engram/PLE: могут отсутствовать/быть лишними при смене arch."""
+    return (
+        "engram_proj" in name
+        or ".ple." in name
+        or name.startswith("ple.")
+    )
+
+
 # ---------------------------------------------------------------- чекпоинты
 def resolve_ckpt(path: str | Path | None,
                  default_dir: str | Path = "runs/qwen38-moe-2b") -> Path:
@@ -80,11 +89,12 @@ def load_model(ckpt: str | Path | None = None, device: str = "cuda",
     # отсутствие router_bias допустимо (старые чекпоинты), всё остальное —
     # несовпадение конфигурации: молча работать со случайными весами нельзя
     missing = [k for k in res.missing_keys
-               if not k.endswith("router_bias") and "engram_proj" not in k]
-    if missing or res.unexpected_keys:
+               if not k.endswith("router_bias") and not _is_engram_key(k)]
+    unexpected = [k for k in res.unexpected_keys if not _is_engram_key(k)]
+    if missing or unexpected:
         raise RuntimeError(
             f"чекпоинт {path} не совпадает с моделью: "
-            f"нет ключей {missing[:5]}, лишние {list(res.unexpected_keys)[:5]}"
+            f"нет ключей {missing[:5]}, лишние {unexpected[:5]}"
         )
 
     # engram-таблица лежит рядом с model.pt отдельным файлом.
