@@ -655,9 +655,23 @@ class QwenMoE(nn.Module):
         drops: list[Tensor] = []
         aux_losses: list[Tensor] = []
         for i, layer in enumerate(self.layers):
+            # PLE считаем вне checkpoint-сегмента слоя и чекпоинтим отдельно:
+            # иначе его активации живут весь recompute слоя и добавляются к
+            # пику MoE (на seq 16384 это ~0.3 ГиБ и OOM на 16 ГиБ).
+            if (layer.ple is not None and ple_emb is not None
+                    and i == cfg.engram_ple_layer):
+                if self.training and torch.is_grad_enabled():
+                    ple_delta = checkpoint(layer.ple, x, ple_emb,
+                                           use_reentrant=False)
+                else:
+                    ple_delta = layer.ple(x, ple_emb)
+                x = x + ple_delta
+                ple_emb_layer = None
+            else:
+                ple_emb_layer = None
             x, aux = layer(x, positions, mask,
                            None if engs is None else engs[i],
-                           ple_emb if i == cfg.engram_ple_layer else None)
+                           ple_emb_layer)
             loads.append(aux["load"])
             drops.append(aux["dropped"])
             aux_losses.append(aux["aux_loss"])
