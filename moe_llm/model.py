@@ -465,7 +465,7 @@ class PLELayer(nn.Module):
         """rms(delta)/rms(x) на подвыборке: дешёвая метрика реального вклада."""
         if not self.training:
             return
-        n = min(4096, x.shape[0] * x.shape[1])
+        n = min(2048, x.shape[0] * x.shape[1])
         xs = x.detach().reshape(-1, self.hidden_size)[:n].float()
         os_ = out.detach().reshape(-1, self.hidden_size)[:n].float()
         rx = xs.pow(2).mean().sqrt().clamp_min(1e-8)
