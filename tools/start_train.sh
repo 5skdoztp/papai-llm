@@ -31,9 +31,10 @@ fi
 ARCH=${ENGRAM_ARCH:-ple}
 EXTRA+=(--engram --engram-arch "$ARCH")
 # PLE добавляет ~0.3 ГиБ активаций в recompute-пик; на seq 16384 запас
-# 16 ГиБ нулевой, поэтому для ple режем группу экспертов 28 -> 24.
+# 16 ГиБ нулевой, поэтому для ple режем группу экспертов 28 -> 24 и
+# offload'им сохранённые активации в RAM (пул pinned-буферов — быстро).
 if [ "$ARCH" = "ple" ]; then
-  EXTRA+=(--moe-expert-chunk 24)
+  EXTRA+=(--moe-expert-chunk 24 --offload-activations)
 fi
 
 # Лог только дописываем: история прогонов должна сохраняться.

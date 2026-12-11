@@ -502,35 +502,66 @@ def _wrap_ckpt(fn, checkpoint):
     return wrapped
 
 
+class _PinnedBufferPool:
+    """Переиспользуемый пул pinned-буферов для offload активаций.
+
+    ``torch.empty(pin_memory=True)`` на каждом сохранённом тензоре (12 слоёв
+    x 8 микробатчей за шаг) синхронизирует устройство и съедает десятки
+    процентов скорости. Формы в прогоне повторяются, поэтому буферы можно
+    держать и переиспользовать: за шаг их выделяется ~число одновременно
+    живых границ (12 слоёв + PLE), дальше идут только копии.
+    """
+
+    def __init__(self) -> None:
+        self._free: dict[tuple, list[Tensor]] = {}
+
+    def acquire(self, tensor: Tensor) -> tuple[tuple, Tensor]:
+        key = (tuple(tensor.shape), tensor.dtype)
+        stack = self._free.get(key)
+        if stack:
+            return key, stack.pop()
+        buf = torch.empty(tensor.size(), dtype=tensor.dtype, pin_memory=True)
+        return key, buf
+
+    def release(self, key: tuple, buf: Tensor) -> None:
+        self._free.setdefault(key, []).append(buf)
+
+
+# пул общий на процесс: переиспользуется между микробатчами и шагами
+_PINNED_POOL = _PinnedBufferPool()
+
+
 @contextlib.contextmanager
 def _saved_activations_on_cpu(pin_memory: bool = True):
     """Аналог torch.autograd.graph.save_on_cpu, но с неблокирующей D2H-копией.
 
-    Штатный save_on_cpu пакует через `packed.copy_(tensor)` без non_blocking,
-    то есть синхронно ждёт каждую копию на хосте: на seq 16384 это 12 копий
-    по 48 МиБ за micro-batch и падение скорости с ~7.0k до ~4.8k tok/s.
     Копия в пинованную память с non_blocking=True идёт в том же потоке, а
     распаковка (H2D, тоже non_blocking) заказана после неё — порядок соблюдён.
+    Pinned-буферы берутся из общего пула, иначе само выделение (cudaHostAlloc)
+    синхронизирует GPU на каждом тензоре и режет скорость.
     """
     dev_mod = torch.cuda
+    pool = _PINNED_POOL
 
     def pack(tensor: torch.Tensor):
         if tensor.device.type != "cuda":
-            return tensor.device, tensor
+            return None, tensor
         if pin_memory and dev_mod.is_available():
-            buf = torch.empty(
-                tensor.size(), dtype=tensor.dtype, layout=tensor.layout,
-                pin_memory=True,
-            )
+            key, buf = pool.acquire(tensor)
             buf.copy_(tensor, non_blocking=True)
-            return tensor.device, buf
-        return tensor.device, tensor.cpu()
+            return ("gpu", key, tensor.device), buf
+        return None, tensor.cpu()
 
     def unpack(packed):
-        device, tensor = packed
-        if tensor.device.type == "cuda":
+        meta, tensor = packed
+        if meta is None:
             return tensor
-        return tensor.to(device, non_blocking=pin_memory)
+        _, key, device = meta
+        out = tensor.to(device, non_blocking=True)
+        # буфер можно вернуть сразу: H2D-чтение и следующая D2H-запись идут
+        # в одном потоке, поэтому порядок гарантирован
+        pool.release(key, tensor)
+        return out
 
     with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
         yield

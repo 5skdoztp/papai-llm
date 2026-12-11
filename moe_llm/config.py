@@ -299,9 +299,11 @@ class TrainConfig:
     dtype: str = "bfloat16"
     gradient_checkpointing: bool = True
     # Держать сохранённые для backward входы чекпоинт-сегментов в CPU RAM.
-    # На seq 16384 освобождает ~0.6 ГиБ, но копии идут по одному потоку и
-    # сериализуются с compute: замер дал падение 7.0k -> 4.8k tok/s. Без этой
-    # опции 16k влезает (после RMSNorm-фикса и down-чанков), поэтому выключено.
+    # На seq 16384 освобождает ~0.6 ГиБ. Раньше копии шли через
+    # torch.empty(pin_memory=True) на каждый тензор и резали скорость
+    # 7.0k -> 4.8k tok/s; сейчас буферы переиспользуются из пула
+    # (_PinnedBufferPool), поэтому опция снова дешёвая и по умолчанию
+    # включена для PLE в start_train.sh.
     offload_activations: bool = False
     torch_compile: bool = False
 
