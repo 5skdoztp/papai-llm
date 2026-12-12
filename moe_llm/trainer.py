@@ -48,6 +48,17 @@ def _is_engram_key(name: str) -> bool:
     )
 
 
+def main_named_parameters(model):
+    """Параметры основной модели для AGC: без engram/PLE.
+
+    У engram/PLE свой оптимизатор (``engram_opt``), а у PLE ``conv1d``
+    инициализируется нулями: ``||p||=0``, поэтому AGC с ``||g||<=lambda*||p||``
+    умножал бы его градиент на ноль навсегда и конв бы не обучался.
+    """
+    return ((n, p) for n, p in model.named_parameters()
+            if not _is_engram_key(n))
+
+
 def _ckpt_key(p: Path) -> tuple[int, str]:
     """Численный порядок; при равном шаге — по имени (детерминированно).
 
@@ -344,8 +355,13 @@ class Trainer:
         # (для MoE — каждый эксперт) ограничивается относительно ||p||, чтобы
         # выброс одного эксперта не масштабировал градиенты всей модели.
         if tc.grad_clip_mode == "agc":
+            # engram/PLE-параметры клипует не AGC, а их собственный оптимизатор:
+            # у PLE conv1d нулевая инициализация, ||p||=0, и AGC (||g|| <= 0.01*||p||)
+            # умножал градиент на ноль НАВСЕГДА — конв не обучался. В add-режиме
+            # engram_proj было не так критично (||p||~5), но дизайн тот же: это
+            # отдельная группа engram_opt.
             clip = adaptive_clip_grad_(
-                self.model.named_parameters(),
+                main_named_parameters(self.model),
                 clip_factor=tc.agc_clip_factor,
                 eps=tc.agc_eps,
                 expert_dim0=self.mc.num_experts if tc.agc_per_expert else None,

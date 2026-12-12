@@ -16,12 +16,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch
 
 from moe_llm.config import ModelConfig, TrainConfig
+from moe_llm.clipping import adaptive_clip_grad_
 from moe_llm.engram import (
     EngramTable, ngram_ids, ngram_ids_ple, ple_head_vocab_sizes,
 )
 from moe_llm.model import QwenMoE, estimate_counts
 from moe_llm.optimizer import EMA, Int8AdamW
-from moe_llm.trainer import load_ckpt, save_ckpt
+from moe_llm.trainer import load_ckpt, save_ckpt, main_named_parameters
 
 
 def tiny_config(use_engram: bool = True) -> ModelConfig:
@@ -340,6 +341,48 @@ def test_ple_forward_backward_step():
     print("OK: PLE forward/backward/step, вклад и отдельная группа параметров")
 
 
+def test_ple_agc_keeps_conv_grad():
+    """AGC не должен морозить PLE conv1d (нулевая инициализация).
+
+    Регрессия: train_step раньше клипал ВСЕ параметры, включая engram/PLE.
+    У ``ple.conv1d`` ||p||=0, поэтому AGC умножал его градиент на ноль каждый
+    шаг, и конв навсегда оставался нулевым (проверено на step-86500..87500).
+    """
+    cfg = tiny_ple_config()
+    cfg.validate()
+    torch.manual_seed(0)
+    model = QwenMoE(cfg)
+    ple = model.layers[cfg.engram_ple_layer].ple
+    assert not ple.conv1d.weight.any(), "старт: conv должен быть нулевым"
+    x = torch.randint(0, 256, (1, 48))
+    y = torch.randint(0, 256, (1, 48))
+
+    # Старое поведение (AGC по всем параметрам) обнуляло градиент — фиксируем.
+    model(x, labels=y)["loss"].backward()
+    assert ple.conv1d.weight.grad is not None
+    assert ple.conv1d.weight.grad.norm() > 0
+    adaptive_clip_grad_(model.named_parameters(), clip_factor=0.01, eps=1e-3)
+    assert ple.conv1d.weight.grad.norm() == 0, \
+        "ожидалось: AGC по всем параметрам зануляет conv (||p||=0)"
+
+    # Как в trainer.train_step: AGC только по основным параметрам.
+    model.zero_grad(set_to_none=True)
+    model(x, labels=y)["loss"].backward()
+    g_before = float(ple.conv1d.weight.grad.norm())
+    assert g_before > 0
+    adaptive_clip_grad_(main_named_parameters(model), clip_factor=0.01, eps=1e-3)
+    assert ple.conv1d.weight.grad.norm() > 0.9 * g_before, \
+        "AGC не должен клипать PLE-параметры (у них свой оптимизатор)"
+
+    # engram_opt реально выводит конв из нуля.
+    opt = Int8AdamW(model.engram_proj_parameters(), lr=1e-2, exact=True)
+    before = ple.conv1d.weight.detach().clone()
+    opt.step()
+    assert not torch.equal(before, ple.conv1d.weight), "conv не обновился"
+    assert torch.count_nonzero(ple.conv1d.weight) > 0, "conv остался нулевым"
+    print("OK: AGC не морозит PLE conv, engram_opt его обучает")
+
+
 def test_ple_checkpoint_roundtrip():
     cfg = tiny_ple_config()
     cfg.validate()
@@ -412,6 +455,7 @@ def main():
     test_checkpoint_roundtrip_and_legacy()
     test_ple_hash()
     test_ple_forward_backward_step()
+    test_ple_agc_keeps_conv_grad()
     test_ple_checkpoint_roundtrip()
     print("ALL OK: engram")
 
