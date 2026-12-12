@@ -129,6 +129,12 @@ def main():
         f"seq {tc.seq_len}, accum {tc.gradient_accumulation_steps}, "
         f"global batch {tc.seq_len*tc.gradient_accumulation_steps} токенов/шаг"
     )
+    train_path = Path(tc.train_manifest)
+    if train_path.exists():
+        print(f"данные: {tc.train_manifest} "
+              f"({train_path.stat().st_size // 2 / 1e9:.2f}B токенов)")
+    else:
+        print(f"данные: {tc.train_manifest} (файл не найден!)")
     if tc.use_ema:
         print(
             f"EMA: decay {tc.ema_decay}, update_every {tc.ema_update_every}, "
