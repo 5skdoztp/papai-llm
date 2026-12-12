@@ -23,7 +23,11 @@ from .gated_delta import chunk_gated_delta
 
 
 def _is_engram_param(name: str) -> bool:
-    """Параметры engram/PLE: их тренирует engram_opt, а не основной Adam."""
+    """Параметры PLE: их тренирует engram_opt, а не основной Adam.
+
+    ``engram_proj`` — ключи старого add-варианта: их игнорируем, чтобы
+    можно было загрузить старый чекпоинт и продолжить уже с PLE.
+    """
     return (
         "engram_proj" in name
         or ".ple." in name
@@ -499,23 +503,16 @@ class DecoderLayer(nn.Module):
         self.moe = MoEBlock(cfg)
         self.input_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
         self.post_attn_norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
-        # старый engram: проекция (dim -> hidden) в residual-поток перед
-        # блоком. PLE (arch="ple") устроен иначе и живёт в self.ple.
-        self.engram_proj = (
-            nn.Linear(cfg.engram_dim, cfg.hidden_size, bias=False)
-            if cfg.use_engram and cfg.engram_arch == "add" else None
-        )
+        # PLE (Qwen4-style) живёт в self.ple и входит в residual до блока;
+        # сам слой читает таблицу через QwenMoE.forward, а не здесь.
         self.ple = (
             PLELayer(cfg)
-            if cfg.use_engram and cfg.engram_arch == "ple"
-            and layer_id == cfg.engram_ple_layer else None
+            if cfg.use_engram and layer_id == cfg.engram_ple_layer else None
         )
 
-    def forward(self, x, positions, mask=None, engram=None, ple_emb=None):
-        if self.ple is not None and ple_emb is not None:
-            x = x + self.ple(x, ple_emb)
-        if engram is not None:
-            x = x + self.engram_proj(engram.to(x.dtype))
+    def forward(self, x, positions, mask=None):
+        # PLE добавляет QwenMoE.forward до вызова блока (у него свой вход —
+        # n-граммная таблица), сам блок — обычные attention + MoE.
         h = self.input_norm(x)
         h = self.attn(h, positions, mask) if not self.is_linear else self.attn(h, mask)
         x = x + h
@@ -645,13 +642,8 @@ class QwenMoE(nn.Module):
         # блоков с padding не бывает (окна из сплошного корпуса) — маска не нужна
         mask = None
         x = self.embed_tokens(input_ids)
-        # список по слоям, а не общий (B,T,L,D): меньше пик на GPU
-        if self.engram is not None and cfg.engram_arch == "ple":
-            ple_emb = self.engram(input_ids)
-            engs = None
-        else:
-            ple_emb = None
-            engs = self.engram.layer_slices(input_ids) if self.engram is not None else None
+        # выход PLE-таблицы: (B, T, hidden), уже на устройстве входа
+        ple_emb = self.engram(input_ids) if self.engram is not None else None
         losses: dict[str, Tensor] = {}
         loads: list[Tensor] = []
         drops: list[Tensor] = []
@@ -660,20 +652,14 @@ class QwenMoE(nn.Module):
             # PLE считаем вне checkpoint-сегмента слоя и чекпоинтим отдельно:
             # иначе его активации живут весь recompute слоя и добавляются к
             # пику MoE (на seq 16384 это ~0.3 ГиБ и OOM на 16 ГиБ).
-            if (layer.ple is not None and ple_emb is not None
-                    and i == cfg.engram_ple_layer):
+            if layer.ple is not None and ple_emb is not None:
                 if self.training and torch.is_grad_enabled():
                     ple_delta = checkpoint(layer.ple, x, ple_emb,
                                            use_reentrant=False)
                 else:
                     ple_delta = layer.ple(x, ple_emb)
                 x = x + ple_delta
-                ple_emb_layer = None
-            else:
-                ple_emb_layer = None
-            x, aux = layer(x, positions, mask,
-                           None if engs is None else engs[i],
-                           ple_emb_layer)
+            x, aux = layer(x, positions, mask)
             loads.append(aux["load"])
             drops.append(aux["dropped"])
             aux_losses.append(aux["aux_loss"])
@@ -752,22 +738,21 @@ class QwenMoE(nn.Module):
             {"params": nodecay, "weight_decay": 0.0},
         ]
 
-    def engram_proj_parameters(self) -> list[nn.Parameter]:
-        """Параметры engram/PLE, которые тренирует отдельный engram_opt.
+    def engram_parameters(self) -> list[nn.Parameter]:
+        """Параметры PLE-слоя для отдельного оптимизатора ``engram_opt``.
 
-        Это engram-проекции старого ``add``-режима или весь PLE-слой
-        (key/value/norms/conv); таблица сюда не входит — её обновляет
-        ``EngramTable.step``.
+        Это key/value-проекции, три нормы и depthwise conv; таблица сюда не
+        входит — её обновляет ``EngramTable.step``. В основной оптимизатор и
+        AGC эти параметры не попадают (у conv нулевая инициализация).
         """
         if self.engram is None:
             return []
-        params: list[nn.Parameter] = []
-        for layer in self.layers:
-            if getattr(layer, "engram_proj", None) is not None:
-                params.append(layer.engram_proj.weight)
-            if getattr(layer, "ple", None) is not None:
-                params.extend(layer.ple.parameters())
-        return params
+        return [
+            p
+            for layer in self.layers
+            if getattr(layer, "ple", None) is not None
+            for p in layer.ple.parameters()
+        ]
 
     def pop_ple_contribution(self) -> float | None:
         """rms(PLE-выход)/rms(residual) на PLE-слое (None без PLE)."""
@@ -823,13 +808,7 @@ def estimate_counts(cfg: ModelConfig) -> dict:
     if not cfg.use_engram:
         engram_proj = 0
         engram_table = 0
-    elif cfg.engram_arch == "add":
-        engram_proj = cfg.num_hidden_layers * H * cfg.engram_dim
-        engram_table = (
-            len(cfg.engram_orders) * cfg.engram_buckets
-            * cfg.num_hidden_layers * cfg.engram_dim
-        )
-    else:  # ple
+    else:
         head_dim = cfg.engram_ple_head_dim
         # key_proj + value_proj (heads*head_dim == H) + 3 нормы + depthwise conv
         engram_proj = 2 * H * H + 3 * H + H * cfg.engram_conv_kernel

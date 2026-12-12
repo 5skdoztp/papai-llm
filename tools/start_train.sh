@@ -24,21 +24,16 @@ if [ -n "$INIT" ]; then
 else
   EXTRA=(--resume)
 fi
-# engram/PLE-таблица (n-граммы в RAM). Нужен при каждом resume: train.py
-# собирает конфиг из кода, а не из config.json чекпоинта.
-# PLE по умолчанию — Qwen4-style; старый add-прогон можно продолжить через
-# ENGRAM_ARCH=add tools/start_train.sh ...
-ARCH=${ENGRAM_ARCH:-ple}
-EXTRA+=(--engram --engram-arch "$ARCH")
+# PLE-таблица (n-граммы в RAM). Нужен при каждом resume: train.py собирает
+# конфиг из кода, а не из config.json чекпоинта. Вариант один — Qwen4 PLE.
+EXTRA+=(--engram)
 # PLE добавляет ~0.3 ГиБ активаций в recompute-пик; на seq 16384 запас
-# 16 ГиБ нулевой, поэтому для ple режем группу экспертов 28 -> 24 и
-# offload'им сохранённые активации в RAM (пул pinned-буферов — быстро).
-if [ "$ARCH" = "ple" ]; then
-  EXTRA+=(--moe-expert-chunk 24 --offload-activations)
-fi
+# 16 ГиБ нулевой, поэтому режем группу экспертов 28 -> 24 и offload'им
+# сохранённые активации в RAM (пул pinned-буферов — быстро).
+EXTRA+=(--moe-expert-chunk 24 --offload-activations)
 
 # Лог только дописываем: история прогонов должна сохраняться.
-echo "# restart: engram arch=$ARCH (1.6B lookup в RAM; ple = 16 голов x 2^20 x 96, conv k4/d3), с ближайшего чекпоинта + новая таблица; seq 16384, accum 8, MTP off, agc_backstop 3.0" \
+echo "# restart: PLE (1.6B lookup в RAM; 16 голов x 2^20 x 96, conv k4/d3), с ближайшего чекпоинта; seq 16384, accum 8, MTP off, agc_backstop 3.0" \
   >> "$OUT/train.log"
 
 env -u PYTORCH_ALLOC_CONF PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \

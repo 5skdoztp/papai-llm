@@ -1,12 +1,14 @@
-"""Engram / PLE: таблица n-грамм в CPU RAM.
+"""PLE: таблица n-грамм в CPU RAM.
 
-Покрывает: детерминированность хэша, разреженный градиент и обновление
+Покрывает: детерминированность PLE-хэша, разреженный градиент и обновление
 только затронутых строк, отдельный чекпоинт ``engram.pt``, загрузку старого
-чекпоинта без таблицы, независимость от ``.to()``/``parameters()``/EMA.
+чекпоинта без таблицы, независимость от ``.to()``/``parameters()``/EMA,
+а также то, что AGC не морозит PLE conv.
 """
 
 import math
 import random
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -18,14 +20,15 @@ import torch
 from moe_llm.config import ModelConfig, TrainConfig
 from moe_llm.clipping import adaptive_clip_grad_
 from moe_llm.engram import (
-    EngramTable, ngram_ids, ngram_ids_ple, ple_head_vocab_sizes,
+    EngramTable, ngram_ids_ple, ple_head_vocab_sizes,
 )
 from moe_llm.model import QwenMoE, estimate_counts
 from moe_llm.optimizer import EMA, Int8AdamW
 from moe_llm.trainer import load_ckpt, save_ckpt, main_named_parameters
 
 
-def tiny_config(use_engram: bool = True) -> ModelConfig:
+def tiny_config() -> ModelConfig:
+    """Модель без таблицы: для проверки старых чекпоинтов/EMA."""
     return ModelConfig(
         vocab_size=256,
         hidden_size=64,
@@ -44,10 +47,7 @@ def tiny_config(use_engram: bool = True) -> ModelConfig:
         shared_intermediate_size=64,
         num_mtp_layers=0,
         max_position_embeddings=128,
-        use_engram=use_engram,
-        engram_orders=(2, 3),
-        engram_buckets=64,
-        engram_dim=8,
+        use_engram=False,
     )
 
 
@@ -71,7 +71,6 @@ def tiny_ple_config() -> ModelConfig:
         num_mtp_layers=0,
         max_position_embeddings=128,
         use_engram=True,
-        engram_arch="ple",
         engram_orders=(2, 3),
         engram_heads_per_order=8,   # 16 голов x 4 = hidden 64
         engram_head_bucket=32,
@@ -79,75 +78,6 @@ def tiny_ple_config() -> ModelConfig:
         engram_ple_layer=1,
         engram_eos_token_id=2,
     )
-
-
-def test_hash():
-    torch.manual_seed(0)
-    ids = torch.randint(0, 256, (2, 40))
-    a = ngram_ids(ids, 2, 2 ** 10, salt=123)
-    b = ngram_ids(ids, 2, 2 ** 10, salt=123)
-    assert torch.equal(a, b), "хэш должен быть детерминированным"
-    assert a.shape == ids.shape
-    assert int(a.min()) >= 0 and int(a.max()) < 2 ** 10
-    # разные порядки/соли не должны совпадать побуквенно
-    c = ngram_ids(ids, 3, 2 ** 10, salt=123)
-    assert not torch.equal(a, c)
-    # причинность: изменение последнего токена не должно менять хэши раньше
-    x = torch.randint(0, 256, (1, 40))
-    y = x.clone()
-    y[0, -1] = (int(y[0, -1]) + 1) % 256
-    hx = ngram_ids(x, 2, 64, 1)
-    hy = ngram_ids(y, 2, 64, 1)
-    assert torch.equal(hx[:, :-1], hy[:, :-1]), "n-грамма смотрит в будущее"
-    assert int(hx[0, -1]) != int(hy[0, -1])
-    print("OK: хэш n-грамм детерминирован и в диапазоне")
-
-
-def test_forward_backward_step():
-    cfg = tiny_config()
-    cfg.validate()
-    torch.manual_seed(0)
-    model = QwenMoE(cfg)
-    assert sum(p.numel() for p in model.parameters()) == estimate_counts(cfg)["total"]
-    # таблица не Parameter и не должна попадать в parameters()/state_dict
-    assert not any(n.endswith(".table") for n, _ in model.named_parameters())
-    assert "engram.table" not in model.state_dict()
-    assert model.engram.table.device.type == "cpu"
-    assert model.engram.table.dtype == torch.bfloat16
-
-    x = torch.randint(0, 256, (1, 48))
-    y = torch.randint(0, 256, (1, 48))
-    before = model.engram.table.clone()
-    out = model(x, labels=y)
-    out["loss"].backward()
-    assert model.engram._grad is not None
-    assert torch.equal(model.engram.table, before), "forward не должен менять таблицу"
-    touched = model.engram.step(1e-3)
-    changed = int((before != model.engram.table).any(dim=1).sum())
-    assert touched > 0 and changed == touched, (touched, changed)
-    assert model.engram._p32 is not None and model.engram._m is not None
-
-    # второй шаг: моменты и per-row bias correction
-    out = model(x, labels=y)
-    out["loss"].backward()
-    touched2 = model.engram.step(1e-3)
-    assert touched2 == touched, (touched2, touched)
-
-    # .to() не должен утащить таблицу на другое устройство/dtype
-    model.to("cpu", torch.float32)
-    assert model.engram.table.device.type == "cpu"
-    assert model.engram.table.dtype == torch.bfloat16
-
-    sd = model.engram.state_dict()
-    t = model.engram.table.clone()
-    model.engram.load_state_dict(sd)
-    assert torch.equal(model.engram.table, t)
-
-    # основной оптимизатор не должен видеть engram-проекции
-    groups = model.trainable_groups(0.1)
-    assert all("engram_proj" not in _name_of(model, p)
-               for g in groups for p in g["params"])
-    print("OK: forward/backward/step, только затронутые строки, .to() не трогает")
 
 
 def _name_of(model, param) -> str:
@@ -158,23 +88,26 @@ def _name_of(model, param) -> str:
 
 
 def test_ema_ignores_table():
-    cfg = tiny_config()
+    cfg = tiny_ple_config()
+    cfg.validate()
     torch.manual_seed(0)
     model = QwenMoE(cfg)
     ema = EMA(model, 0.99)
-    assert all("engram" not in k or "engram_proj" in k for k in ema.shadow), \
+    # таблица — не Parameter, её в тенях EMA быть не должно; PLE-проекции
+    # (key/value/norms/conv) — обычные веса и усредняются как все прочие.
+    assert all("table" not in k for k in ema.shadow), \
         "EMA не должна хранить таблицу"
     print("OK: EMA не тащит таблицу")
 
 
 def test_checkpoint_roundtrip_and_legacy():
-    cfg = tiny_config()
+    cfg = tiny_ple_config()
     cfg.validate()
     torch.manual_seed(0)
     model = QwenMoE(cfg)
     opt = Int8AdamW(model.trainable_groups(0.1), lr=1e-3)
-    proj = model.engram_proj_parameters()
-    eopt = Int8AdamW(proj, lr=5e-4, weight_decay=0.0, exact=True)
+    eopt = Int8AdamW(model.engram_parameters(), lr=5e-4, weight_decay=0.0,
+                     exact=True)
     ema = EMA(model, 0.99)
     rng = random.Random(1)
 
@@ -194,12 +127,15 @@ def test_checkpoint_roundtrip_and_legacy():
         p = save_ckpt(model, opt, ema, tc, 7, rng, [3.0], eopt)
         assert (p / "engram.pt").is_file(), "engram.pt не сохранён"
         assert not list(td.glob("step-*/*.tmp")), "остались .tmp"
+        import json
+        saved = json.loads((p / "config.json").read_text())["model"]
+        assert "engram_arch" not in saved, "add-архитектуры в конфиге быть не должно"
 
         # загрузка в свежую модель
         torch.manual_seed(99)
         m2 = QwenMoE(cfg)
         o2 = Int8AdamW(m2.trainable_groups(0.1), lr=1e-3)
-        e2 = Int8AdamW(m2.engram_proj_parameters(), lr=5e-4, weight_decay=0.0,
+        e2 = Int8AdamW(m2.engram_parameters(), lr=5e-4, weight_decay=0.0,
                        exact=True)
         step = load_ckpt(str(p / "model.pt"), m2, o2, None, random.Random(0), e2)
         assert step == 7
@@ -228,8 +164,8 @@ def test_checkpoint_roundtrip_and_legacy():
         assert pr["windows"] > 0 and math.isfinite(pr["loss"]), pr
 
         # старый чекпоинт без engram.pt: таблица начинается с нуля,
-        # а EMA без теней engram-проекций не должна падать (они новые)
-        cfg_off = tiny_config(use_engram=False)
+        # а EMA без теней PLE-параметров не должна падать (они новые)
+        cfg_off = tiny_config()
         torch.manual_seed(5)
         m_off = QwenMoE(cfg_off)
         o_off = Int8AdamW(m_off.trainable_groups(0.1), lr=1e-3)
@@ -247,6 +183,48 @@ def test_checkpoint_roundtrip_and_legacy():
         assert m3.engram.attach_step == 8
         assert m3.engram.table.abs().max() < 0.2
     print("OK: чекпоинт engram.pt и загрузка старого чекпоинта без таблицы")
+
+
+def test_add_table_rejected():
+    """Старый add-вариант удалён: его таблица не грузится, остов — да."""
+    cfg = tiny_ple_config()
+    cfg.validate()
+    torch.manual_seed(0)
+    model = QwenMoE(cfg)
+    opt = Int8AdamW(model.trainable_groups(0.1), lr=1e-3)
+    eopt = Int8AdamW(model.engram_parameters(), lr=5e-4, weight_decay=0.0,
+                     exact=True)
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        p = save_ckpt(model, opt, None,
+                      TrainConfig(output_dir=str(td), keep_last=2), 5,
+                      random.Random(0), [3.0], eopt)
+        es = torch.load(p / "engram.pt", map_location="cpu",
+                        weights_only=False)
+        es["engram"]["arch"] = "add"
+        old = td / "old-add"
+        old.mkdir()
+        torch.save(es, old / "engram.pt")
+        shutil.copy(p / "model.pt", old / "model.pt")
+
+        m2 = QwenMoE(cfg)
+        o2 = Int8AdamW(m2.trainable_groups(0.1), lr=1e-3)
+        e2 = Int8AdamW(m2.engram_parameters(), lr=5e-4, weight_decay=0.0,
+                       exact=True)
+        step = load_ckpt(str(old / "model.pt"), m2, o2, None,
+                         random.Random(0), e2)
+        assert step == 5
+        assert m2.engram.attach_step == 5, "add-таблица -> новая PLE с нуля"
+        assert not torch.equal(m2.engram.table, model.engram.table)
+
+        # прямая загрузка add-таблицы должна явно падать
+        try:
+            m2.engram.load_state_dict(es["engram"])
+        except RuntimeError as e:
+            assert "только PLE" in str(e), e
+        else:
+            raise AssertionError("add-таблица должна отвергаться")
+    print("OK: add-таблица отвергается, остов загружается")
 
 
 def test_ple_hash():
@@ -336,8 +314,16 @@ def test_ple_forward_backward_step():
     groups = model.trainable_groups(0.1)
     assert all(".ple." not in _name_of(model, p)
                for g in groups for p in g["params"])
-    ple_params = model.engram_proj_parameters()
+    ple_params = model.engram_parameters()
     assert any(".ple." in _name_of(model, p) for p in ple_params)
+
+    # таблица не Parameter и не должна попадать в parameters()/state_dict,
+    # а .to() не должен утащить её с CPU или сменить dtype
+    assert not any(n.endswith(".table") for n, _ in model.named_parameters())
+    assert not any("table" in k for k in model.state_dict())
+    model.to("cpu", torch.float32)
+    assert model.engram.table.device.type == "cpu"
+    assert model.engram.table.dtype == torch.bfloat16
     print("OK: PLE forward/backward/step, вклад и отдельная группа параметров")
 
 
@@ -375,7 +361,7 @@ def test_ple_agc_keeps_conv_grad():
         "AGC не должен клипать PLE-параметры (у них свой оптимизатор)"
 
     # engram_opt реально выводит конв из нуля.
-    opt = Int8AdamW(model.engram_proj_parameters(), lr=1e-2, exact=True)
+    opt = Int8AdamW(model.engram_parameters(), lr=1e-2, exact=True)
     before = ple.conv1d.weight.detach().clone()
     opt.step()
     assert not torch.equal(before, ple.conv1d.weight), "conv не обновился"
@@ -383,80 +369,13 @@ def test_ple_agc_keeps_conv_grad():
     print("OK: AGC не морозит PLE conv, engram_opt его обучает")
 
 
-def test_ple_checkpoint_roundtrip():
-    cfg = tiny_ple_config()
-    cfg.validate()
-    torch.manual_seed(0)
-    model = QwenMoE(cfg)
-    opt = Int8AdamW(model.trainable_groups(0.1), lr=1e-3)
-    eopt = Int8AdamW(model.engram_proj_parameters(), lr=5e-4,
-                     weight_decay=0.0, exact=True)
-    ema = EMA(model, 0.99)
-    rng = random.Random(1)
-    x = torch.randint(0, 256, (1, 32))
-    for _ in range(2):
-        model.zero_grad(set_to_none=True)
-        eopt.zero_grad(set_to_none=True)
-        out = model(x, labels=x)
-        out["loss"].backward()
-        opt.step()
-        model.engram.step(1e-3)
-        eopt.step()
-
-    with tempfile.TemporaryDirectory() as td:
-        td = Path(td)
-        tc = TrainConfig(output_dir=str(td), keep_last=2, use_ema=True)
-        p = save_ckpt(model, opt, ema, tc, 7, rng, [3.0], eopt)
-        import json
-        saved = json.loads((p / "config.json").read_text())["model"]
-        assert saved["engram_arch"] == "ple"
-
-        torch.manual_seed(99)
-        m2 = QwenMoE(cfg)
-        o2 = Int8AdamW(m2.trainable_groups(0.1), lr=1e-3)
-        e2 = Int8AdamW(m2.engram_proj_parameters(), lr=5e-4,
-                       weight_decay=0.0, exact=True)
-        step = load_ckpt(str(p / "model.pt"), m2, o2, None, random.Random(0), e2)
-        assert step == 7
-        assert torch.equal(m2.engram.table, model.engram.table)
-        assert m2.engram.opt_steps == model.engram.opt_steps
-
-        from moe_llm.inference import load_model, perplexity
-        m_inf, cfg_inf, _ = load_model(p, device="cpu", dtype="float32")
-        assert cfg_inf.engram_arch == "ple"
-        assert torch.equal(m_inf.engram.table, model.engram.table)
-        assert m_inf.engram._p32 is None
-        pr = perplexity(m_inf, list(range(16)), seq_len=8)
-        assert pr["windows"] > 0 and math.isfinite(pr["loss"]), pr
-
-        # attach PLE к add-чекпоинту: форма не та -> таблица с нуля,
-        # но веса остова грузятся
-        add = tiny_config()
-        torch.manual_seed(3)
-        m_add = QwenMoE(add)
-        o_add = Int8AdamW(m_add.trainable_groups(0.1), lr=1e-3)
-        p_add = save_ckpt(m_add, o_add, None,
-                          TrainConfig(output_dir=str(td), keep_last=2), 9,
-                          random.Random(0), [3.0])
-        m_att = QwenMoE(cfg)
-        o_att = Int8AdamW(m_att.trainable_groups(0.1), lr=1e-3)
-        e_att = Int8AdamW(m_att.engram_proj_parameters(), lr=5e-4,
-                          weight_decay=0.0, exact=True)
-        step = load_ckpt(str(p_add / "model.pt"), m_att, o_att, None,
-                         random.Random(0), e_att)
-        assert step == 9 and m_att.engram.attach_step == 9
-    print("OK: PLE-чекпоинт, инференс и attach к add-чекпоинту")
-
-
 def main():
-    test_hash()
-    test_forward_backward_step()
     test_ema_ignores_table()
     test_checkpoint_roundtrip_and_legacy()
+    test_add_table_rejected()
     test_ple_hash()
     test_ple_forward_backward_step()
     test_ple_agc_keeps_conv_grad()
-    test_ple_checkpoint_roundtrip()
     print("ALL OK: engram")
 
 

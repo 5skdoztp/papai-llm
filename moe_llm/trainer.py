@@ -176,13 +176,13 @@ def load_ckpt(path: str, model: QwenMoE, opt: Int8AdamW | None, ema: EMA | None,
         ep = Path(path).parent / "engram.pt"
         if ep.exists():
             es = torch.load(ep, map_location="cpu", weights_only=False)
-            sd_arch = str(es["engram"].get("arch", "add")).lower()
-            if sd_arch != model.engram.arch:
-                # смена архитектуры (attach PLE к add-чекпоинту и наоборот):
-                # таблицу и её проекции начинаем с нуля, веса остова грузим
+            sd_arch = str(es["engram"].get("arch", "ple")).lower()
+            if sd_arch != "ple":
+                # старый add-вариант удалён из кода: его таблицу загрузить
+                # нельзя, но веса остова грузятся — продолжаем с новой PLE.
                 model.engram.attach_step = step
-                print(f"engram: таблица {sd_arch} не подходит модели "
-                      f"{model.engram.arch} — начинаю с новой")
+                print(f"engram: таблица {sd_arch!r} больше не поддерживается — "
+                      f"начинаю новую PLE с нуля")
             else:
                 model.engram.load_state_dict(es["engram"])
                 if engram_opt is not None and es.get("proj_opt"):
@@ -262,10 +262,10 @@ class Trainer:
         groups = self.model.trainable_groups(tc.weight_decay)
         self.opt = Int8AdamW(groups, lr=tc.lr, betas=tc.betas, eps=tc.eps,
                              weight_decay=tc.weight_decay)
-        # engram: отдельный оптимизатор для проекций (dim -> hidden), сама
-        # таблица обновляется внутри EngramTable.step. exact=True — состояния
-        # во fp32: у проекций значения ~0.02, bf16-состояния Adam их «морозят».
-        proj = self.model.engram_proj_parameters()
+        # PLE: отдельный оптимизатор для key/value/норм/conv; сама таблица
+        # обновляется внутри EngramTable.step. exact=True — состояния во fp32:
+        # у проекций значения ~0.02, bf16-состояния Adam их «морозят».
+        proj = self.model.engram_parameters()
         self.engram_opt = (
             Int8AdamW(proj, lr=tc.engram_lr, betas=tc.betas, eps=tc.eps,
                       weight_decay=0.0, exact=True)
@@ -357,9 +357,8 @@ class Trainer:
         if tc.grad_clip_mode == "agc":
             # engram/PLE-параметры клипует не AGC, а их собственный оптимизатор:
             # у PLE conv1d нулевая инициализация, ||p||=0, и AGC (||g|| <= 0.01*||p||)
-            # умножал градиент на ноль НАВСЕГДА — конв не обучался. В add-режиме
-            # engram_proj было не так критично (||p||~5), но дизайн тот же: это
-            # отдельная группа engram_opt.
+            # умножал градиент на ноль НАВСЕГДА — конв не обучался. Это
+            # отдельная группа engram_opt, поэтому AGC её не видит.
             clip = adaptive_clip_grad_(
                 main_named_parameters(self.model),
                 clip_factor=tc.agc_clip_factor,

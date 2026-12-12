@@ -1,16 +1,18 @@
-"""Engram / PLE: большая таблица n-граммных эмбеддингов вне GPU.
+"""PLE: большая таблица n-граммных эмбеддингов вне GPU (Qwen4-style).
 
-Идея из Qwen3.8-Flash-Next / Qwen4 (и Gemma): кроме обычных весов у модели
-есть таблица, которая по хэшу n-граммы выдаёт маленький вектор на каждый
-слой. Таблица огромная, но на каждом шаге из неё читается только горстка
-строк, поэтому её держат в RAM (или на SSD через mmap), а не в VRAM.
-В llama.cpp такая таблица грузится отдельным GGUF через ``--ple``.
+Идея из Qwen3.8-Flash-Next / Qwen4: кроме обычных весов у модели есть
+таблица, которая по хэшу n-граммы выдаёт маленький вектор. Таблица огромная,
+но на каждом шаге из неё читается только горстка строк, поэтому её держат в
+RAM (или на SSD через mmap), а не в VRAM. В llama.cpp такая таблица грузится
+отдельным GGUF через ``--ple``.
 
 Здесь таблица — обычный (НЕ ``nn.Parameter``) тензор bf16 на CPU::
 
-    table: (len(orders)*buckets, layers*dim)  bf16
-    p32:   то же самое в fp32 (мастер, чтобы bf16 не «замораживал» шаг)
-    m, v:  состояния Adam в int8 + масштаб на строку (как в Int8AdamW)
+    table: (sum(primes), head_dim)  bf16
+
+``primes`` — простые модули голов (8 голов на порядок n-граммы), поэтому
+строки разных голов/порядков не пересекаются и коллизии хэшей не
+складываются. Как и в Qwen4, у таблицы один слой-потребитель (PLE-слой).
 
 Так таблица не попадает ни в ``state_dict`` модели, ни в ``parameters()``,
 а значит её не трогают AGC, EMA и основной оптимизатор; чекпоинтится она
@@ -27,14 +29,9 @@ from __future__ import annotations
 import math
 
 import torch
-import torch.nn.functional as F
 from torch import Tensor
 
 from .optimizer import QMAX, V_TINY, _quantize_absmax
-
-_MASK63 = (1 << 63) - 1
-_HASH_PRIME = 1_000_003
-_HASH_SALT = 0x5DEECE66D
 
 # ---- Qwen4 PLE: splitmix64-хэш с простыми модулями ----
 _MASK64 = (1 << 64) - 1
@@ -143,23 +140,6 @@ def ngram_ids_ple(input_ids: Tensor, order: int, primes: Tensor,
     return idx
 
 
-def ngram_ids(input_ids: Tensor, order: int, buckets: int, salt: int) -> Tensor:
-    """Хэш n-грамм: ``(B, T)`` int64 -> ``(B, T)`` индексов в ``[0, buckets)``.
-
-    Окно для позиции t — токены ``t-order+1 .. t``; недостающие слева
-    заменяются нулём (позиций единицы на 16k, влиянием пренебрегаем).
-    ``buckets`` обязан быть степенью двойки (маска вместо деления).
-    """
-    h = torch.full_like(input_ids, salt & _MASK63)
-    T = input_ids.shape[1]
-    for j in range(order):
-        # токен из позиции t-(order-1-j); слева недостающее — нули
-        shifted = F.pad(input_ids, (order - 1 - j, 0))[..., :T]
-        h = (h * _HASH_PRIME + shifted) & _MASK63
-        h = h ^ (h >> 29)
-    return h & (buckets - 1)
-
-
 class _GatherRows(torch.autograd.Function):
     """index_select с ручным накоплением разреженного градиента.
 
@@ -182,7 +162,7 @@ class _GatherRows(torch.autograd.Function):
 
 
 class EngramTable:
-    """Таблица n-граммных эмбеддингов на CPU + её разреженный Adam."""
+    """PLE-таблица n-граммных эмбеддингов на CPU + её разреженный Adam."""
 
     def __init__(self, cfg) -> None:
         self.orders = tuple(int(o) for o in cfg.engram_orders)
@@ -190,68 +170,44 @@ class EngramTable:
             raise ValueError(
                 f"engram_orders должны быть в диапазоне 2..8, получено {self.orders}"
             )
-        self.arch = str(getattr(cfg, "engram_arch", "add")).lower()
-        if self.arch not in ("add", "ple"):
-            raise ValueError(f"неизвестная engram_arch: {self.arch!r}")
-        self.buckets = int(cfg.engram_buckets)
-        self.layers = int(cfg.num_hidden_layers)
-
-        if self.arch == "add":
-            if self.buckets <= 0 or self.buckets & (self.buckets - 1):
-                raise ValueError("engram_buckets должна быть степенью двойки")
-            self.dim = int(cfg.engram_dim)
-            self.width = self.layers * self.dim
-            self.rows = len(self.orders) * self.buckets
-            self.output_dim = self.width
-            self.ngram_heads = 0
-            self.head_dim = self.dim
-            self.heads_per_order = 0
-            self.ngram_size = max(self.orders)
-            self.eos_id = 0
-            self.head_bucket = self.buckets
-            self.ple_layer_index = 0
-            self._primes: Tensor | None = None
-            self._offsets: Tensor | None = None
-            self._multipliers: list[int] = []
-            self._order_slices: dict[int, slice] = {}
-        else:
-            # Qwen4 PLE: heads_per_order голов на каждый порядок, у каждой
-            # головы свой простой модуль; вектор голов = hidden_size, поэтому
-            # таблица имеет ширину head_dim, а не layers*dim.
-            self.heads_per_order = int(cfg.engram_heads_per_order)
-            self.ngram_heads = len(self.orders) * self.heads_per_order
-            if cfg.hidden_size % self.ngram_heads:
-                raise ValueError(
-                    f"hidden_size ({cfg.hidden_size}) не делится на число "
-                    f"голов PLE ({self.ngram_heads})"
-                )
-            self.head_dim = cfg.hidden_size // self.ngram_heads
-            self.dim = self.head_dim
-            self.ngram_size = max(self.orders)
-            self.eos_id = int(cfg.engram_eos_token_id)
-            self.head_bucket = int(cfg.engram_head_bucket)
-            # Один PLE-слой -> его индекс в списке ple_layer_ids всегда 0
-            # (Qwen4 завязывает на него seed множителей и сдвиг простых).
-            self.ple_layer_index = 0
-            sizes = ple_head_vocab_sizes(cfg, self.ple_layer_index)
-            offsets = []
-            total = 0
-            for size in sizes:
-                offsets.append(total)
-                total += size
-            self.rows = total
-            self.width = self.head_dim
-            self.output_dim = self.ngram_heads * self.head_dim
-            self._primes = torch.tensor(sizes, dtype=torch.long)
-            self._offsets = torch.tensor(offsets, dtype=torch.long)
-            self._multipliers = build_ple_multipliers(
-                cfg.vocab_size, self.ngram_size, self.ple_layer_index,
-                int(cfg.engram_seed),
+        # Qwen4 PLE: heads_per_order голов на каждый порядок, у каждой
+        # головы свой простой модуль; вектор голов = hidden_size, поэтому
+        # таблица имеет ширину head_dim, а не layers*dim.
+        self.heads_per_order = int(cfg.engram_heads_per_order)
+        self.ngram_heads = len(self.orders) * self.heads_per_order
+        if cfg.hidden_size % self.ngram_heads:
+            raise ValueError(
+                f"hidden_size ({cfg.hidden_size}) не делится на число "
+                f"голов PLE ({self.ngram_heads})"
             )
-            self._order_slices = {
-                o: slice(i * self.heads_per_order, (i + 1) * self.heads_per_order)
-                for i, o in enumerate(self.orders)
-            }
+        self.head_dim = cfg.hidden_size // self.ngram_heads
+        self.ngram_size = max(self.orders)
+        self.eos_id = int(cfg.engram_eos_token_id)
+        self.head_bucket = int(cfg.engram_head_bucket)
+        # Один PLE-слой -> его индекс в списке ple_layer_ids всегда 0
+        # (Qwen4 завязывает на него seed множителей и сдвиг простых).
+        self.ple_layer_index = 0
+        sizes = ple_head_vocab_sizes(cfg, self.ple_layer_index)
+        offsets = []
+        total = 0
+        for size in sizes:
+            offsets.append(total)
+            total += size
+        self.rows = total
+        self.width = self.head_dim
+        self.output_dim = self.ngram_heads * self.head_dim
+        self._primes = torch.tensor(sizes, dtype=torch.long)
+        self._offsets = torch.tensor(offsets, dtype=torch.long)
+        self._multipliers = build_ple_multipliers(
+            cfg.vocab_size, self.ngram_size, self.ple_layer_index,
+            int(cfg.engram_seed),
+        )
+        self._order_slices = {
+            o: slice(i * self.heads_per_order, (i + 1) * self.heads_per_order)
+            for i, o in enumerate(self.orders)
+        }
+        # метка для engram.pt: старые add-таблицы несовместимы по форме
+        self.arch = "ple"
 
         self.table = torch.empty(self.rows, self.width, dtype=torch.bfloat16)
         torch.nn.init.normal_(self.table, std=0.02)
@@ -286,19 +242,7 @@ class EngramTable:
         return b
 
     # ---- forward ----
-    def _gather_add(self, input_ids: Tensor) -> Tensor:
-        """``(B, T)`` -> ``(B*T, layers*dim)`` на CPU (bf16, с автографом)."""
-        n = input_ids.shape[0] * input_ids.shape[1]
-        idx = torch.cat([
-            ngram_ids(input_ids, o, self.buckets, _HASH_SALT + i * 7919).reshape(-1)
-            + i * self.buckets
-            for i, o in enumerate(self.orders)
-        ]).to("cpu")
-        flat = _GatherRows.apply(self.seed, self, idx)      # (orders*n, width) CPU
-        # порядки суммируются: у них общий выход, градиент уходит в оба блока
-        return flat.view(len(self.orders), n, self.width).sum(0)
-
-    def _gather_ple(self, input_ids: Tensor) -> Tensor:
+    def _gather(self, input_ids: Tensor) -> Tensor:
         """``(B, T)`` -> ``(B*T, heads*head_dim)`` на CPU (bf16, с автографом)."""
         # хэш считаем на CPU: индексы всё равно едут туда, а int64-арифметика
         # на 16k токенов дешевле, чем синхронизация ради неё с GPU
@@ -317,38 +261,11 @@ class EngramTable:
         flat = _GatherRows.apply(self.seed, self, idx)
         return flat.view(n, self.output_dim)
 
-    def _gather(self, input_ids: Tensor) -> Tensor:
-        if self.arch == "ple":
-            return self._gather_ple(input_ids)
-        return self._gather_add(input_ids)
-
     def __call__(self, input_ids: Tensor) -> Tensor:
-        """Выход таблицы на устройстве входа.
-
-        ``add``: ``(B, T, layers, dim)``; ``ple``: ``(B, T, hidden)``.
-        """
+        """Выход таблицы на устройстве входа: ``(B, T, hidden)``."""
         B, T = input_ids.shape
-        if self.arch == "ple":
-            return self._gather(input_ids).view(B, T, self.output_dim).to(
-                input_ids.device)
-        return self._gather(input_ids).view(
-            B, T, self.layers, self.dim).to(input_ids.device)
-
-    def layer_slices(self, input_ids: Tensor) -> list[Tensor]:
-        """По тензору ``(B, T, dim)`` на слой, уже на устройстве входа.
-
-        Так на GPU живёт только то, что нужно проекциям (по ``B*T*dim``
-        bf16 на слой), а не общий ``(B, T, layers, dim)`` плюс его градиент.
-        На пике это экономит ~2 * B*T*layers*dim*2 байт (192 МиБ при dim 256).
-        Для PLE слой один — возвращаем один срез.
-        """
-        B, T = input_ids.shape
-        if self.arch == "ple":
-            return [self._gather(input_ids).view(B, T, self.output_dim).to(
-                input_ids.device)]
-        x = self._gather(input_ids).view(B, T, self.layers, self.dim)
-        dev = input_ids.device
-        return [x[:, :, i].to(dev) for i in range(self.layers)]
+        return self._gather(input_ids).view(B, T, self.output_dim).to(
+            input_ids.device)
 
     # ---- backward-накопление ----
     def accumulate(self, idx: Tensor, grad_out: Tensor) -> None:
@@ -431,21 +348,15 @@ class EngramTable:
         sd = {
             "arch": self.arch,
             "orders": list(self.orders),
-            "buckets": self.buckets,
-            "dim": self.dim,
-            "layers": self.layers,
+            "head_dim": self.head_dim,
+            "heads_per_order": self.heads_per_order,
+            "head_bucket": self.head_bucket,
+            "ple_layer_index": self.ple_layer_index,
             "table": self.table,
             "row_step": self._row_step,
             "opt_steps": self.opt_steps,
             "attach_step": self.attach_step,
         }
-        if self.arch == "ple":
-            sd.update(
-                head_dim=self.head_dim,
-                heads_per_order=self.heads_per_order,
-                head_bucket=self.head_bucket,
-                ple_layer_index=self.ple_layer_index,
-            )
         if self._m is not None:
             sd["m_q"], sd["m_s"] = _quantize_absmax(self._m.float())
             sd["l_q"], sd["l_s"] = _quantize_absmax(
@@ -457,35 +368,23 @@ class EngramTable:
         """``with_optim=False`` — только таблица (инференсу состояния Adam
         не нужны: распаковка 1.6B int8 в m/v/p32 стоила бы ~16 ГБ RAM и
         десятки секунд на каждый запуск generate/perplexity)."""
-        sd_arch = str(sd.get("arch", "add")).lower()
-        if sd_arch != self.arch:
+        sd_arch = str(sd.get("arch", "ple")).lower()
+        if sd_arch != "ple":
             raise RuntimeError(
-                f"engram-таблица другой архитектуры: чекпоинт {sd_arch}, "
-                f"модель {self.arch}"
+                f"engram-таблица архитектуры {sd_arch!r}: поддерживается "
+                f"только PLE (старый add-вариант удалён из кода)"
             )
-        if self.arch == "add":
-            if (tuple(sd["orders"]) != self.orders
-                    or int(sd["buckets"]) != self.buckets
-                    or int(sd["dim"]) != self.dim
-                    or int(sd["layers"]) != self.layers):
-                raise RuntimeError(
-                    "engram-таблица не совпадает по форме: "
-                    f"чекпоинт {sd['orders']}/{sd['buckets']}/{sd['dim']}/"
-                    f"{sd['layers']}, модель {self.orders}/{self.buckets}/"
-                    f"{self.dim}/{self.layers}"
-                )
-        else:
-            if (tuple(sd["orders"]) != self.orders
-                    or int(sd.get("heads_per_order", -1)) != self.heads_per_order
-                    or int(sd.get("head_dim", -1)) != self.head_dim
-                    or int(sd.get("head_bucket", -1)) != self.head_bucket):
-                raise RuntimeError(
-                    "PLE-таблица не совпадает по форме: "
-                    f"чекпоинт {sd.get('orders')}/"
-                    f"{sd.get('heads_per_order')}/{sd.get('head_dim')}, "
-                    f"модель {self.orders}/{self.heads_per_order}/"
-                    f"{self.head_dim}"
-                )
+        if (tuple(sd["orders"]) != self.orders
+                or int(sd.get("heads_per_order", -1)) != self.heads_per_order
+                or int(sd.get("head_dim", -1)) != self.head_dim
+                or int(sd.get("head_bucket", -1)) != self.head_bucket):
+            raise RuntimeError(
+                "PLE-таблица не совпадает по форме: "
+                f"чекпоинт {sd.get('orders')}/"
+                f"{sd.get('heads_per_order')}/{sd.get('head_dim')}, "
+                f"модель {self.orders}/{self.heads_per_order}/"
+                f"{self.head_dim}"
+            )
         if tuple(sd["table"].shape) != (self.rows, self.width):
             raise RuntimeError(
                 f"engram-таблица не совпадает по размеру: "
