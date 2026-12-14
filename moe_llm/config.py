@@ -220,8 +220,10 @@ class TrainConfig:
     # данные
     # данные: готовые uint16-бинарники из tools/build_corpus.py
     # (имя "manifest" историческое — это не JSON, а путь к .bin)
-    # train2x.bin — старый корпус + 18.39B новых fw2-токенов (36.68B всего).
-    train_manifest: str = "data/ru/train2x.bin"
+    # trainmix.bin — сбалансированный микс на 11.07B токенов:
+    # FineWeb2-HQ (quality_score >= 0.5) 45.2%, Librusec 22.8%,
+    # Taiga (проза + новости) 15.8%, Wikipedia 11.7%, Habr 4.4%.
+    train_manifest: str = "data/ru/trainmix.bin"
     # train_eval.bin собран из того же начала потоков, что и train.bin,
     # поэтому он НЕ held-out. heldout_fw2.bin — файлы FineWeb2 после отсечки train.
     eval_manifest: str = "data/ru/heldout_fw2.bin"
