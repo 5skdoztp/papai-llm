@@ -6,7 +6,7 @@
 цифры для seq_len=4096 должны совпадать с `eval loss` в train.log.
 
     .venv/bin/python tools/eval_compare.py \
-        runs/qwen38-moe-2b/step-73000 runs/qwen38-moe-2b/step-74000 \
+        runs/papai0.2-moe-2b/step-73000 runs/papai0.2-moe-2b/step-74000 \
         --seq-lens 4096,16384 --tokens 410000
 
 Модель строится по config.json самого чекпоинта (поэтому можно сравнивать

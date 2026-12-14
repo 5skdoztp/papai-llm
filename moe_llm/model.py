@@ -437,8 +437,11 @@ class PLELayer(nn.Module):
             dilation=self.conv_dilation, bias=False,
         )
         nn.init.zeros_(self.conv1d.weight)
-        # диагностика вклада: накапливаем rms(out)/rms(x) без .item() в шаге
+        # диагностика вклада: накапливаем rms(out), rms(x) и их отношение
+        # без .item() в шаге (иначе лишняя синхронизация с GPU)
         self._contrib_acc: Tensor | None = None
+        self._contrib_out: Tensor | None = None
+        self._contrib_in: Tensor | None = None
         self._contrib_n = 0
 
     def forward(self, x: Tensor, emb: Tensor) -> Tensor:
@@ -480,17 +483,42 @@ class PLELayer(nn.Module):
         self._contrib_acc = (
             ratio if self._contrib_acc is None else self._contrib_acc + ratio
         )
+        self._contrib_out = (
+            ro if self._contrib_out is None else self._contrib_out + ro
+        )
+        self._contrib_in = (
+            rx if self._contrib_in is None else self._contrib_in + rx
+        )
         self._contrib_n += 1
 
     @torch.no_grad()
-    def pop_contribution(self) -> float | None:
-        """Средний вклад с прошлого вызова (для строки лога)."""
+    def pop_stats(self) -> dict | None:
+        """Средние rms(out), rms(x) и их отношение с прошлого вызова.
+
+        ``ratio`` — то же число, что раньше отдавал ``pop_contribution``,
+        но в лог удобнее писать ещё и абсолютные нормы: по ним видно,
+        растёт ли сам выход PLE или просто residual.
+        """
         if self._contrib_n == 0:
             return None
-        value = float(self._contrib_acc.item()) / self._contrib_n
+        n = self._contrib_n
+        stats = {
+            "ratio": float(self._contrib_acc.item()) / n,
+            "out_rms": float(self._contrib_out.item()) / n,
+            "in_rms": float(self._contrib_in.item()) / n,
+            "n": n,
+        }
         self._contrib_acc = None
+        self._contrib_out = None
+        self._contrib_in = None
         self._contrib_n = 0
-        return value
+        return stats
+
+    @torch.no_grad()
+    def pop_contribution(self) -> float | None:
+        """Средний ``rms(out)/rms(x)`` с прошлого вызова (совместимость)."""
+        stats = self.pop_stats()
+        return None if stats is None else stats["ratio"]
 
 
 class DecoderLayer(nn.Module):
@@ -754,12 +782,21 @@ class QwenMoE(nn.Module):
             for p in layer.ple.parameters()
         ]
 
-    def pop_ple_contribution(self) -> float | None:
-        """rms(PLE-выход)/rms(residual) на PLE-слое (None без PLE)."""
+    def pop_ple_stats(self) -> dict | None:
+        """Диагностика PLE-слоя: ratio, абсолютные rms(out)/rms(x), n.
+
+        У PLE нет отдельного loss-терма: он входит в общий CE через residual.
+        Поэтому в лог пишем вклад и нормы, а не фиктивный «engram loss».
+        """
         for layer in self.layers:
             if getattr(layer, "ple", None) is not None:
-                return layer.ple.pop_contribution()
+                return layer.ple.pop_stats()
         return None
+
+    def pop_ple_contribution(self) -> float | None:
+        """rms(PLE-выход)/rms(residual) на PLE-слое (None без PLE)."""
+        stats = self.pop_ple_stats()
+        return None if stats is None else stats["ratio"]
 
 
 # ------------------------------------------------------------------

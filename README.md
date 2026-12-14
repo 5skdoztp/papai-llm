@@ -85,8 +85,8 @@ systemctl --user stop llama-server   # или kill <pid>
 .venv/bin/python -u train.py --resume
 
 # мягкая остановка: сохраняет чекпоинт на текущем шаге и выходит
-touch runs/qwen38-moe-2b/STOP
-rm runs/qwen38-moe-2b/STOP      # обязательно убрать перед --resume
+touch runs/papai0.2-moe-2b/STOP
+rm runs/papai0.2-moe-2b/STOP      # обязательно убрать перед --resume
 ```
 
 Чекпоинты пишутся атомарно (`model.pt.tmp` → `os.replace`), поэтому kill
@@ -113,12 +113,12 @@ rm runs/qwen38-moe-2b/STOP      # обязательно убрать перед
 ```bash
 # быстрые автопроверки: токенизатор, конечность логитов, причинность,
 # детерминизм greedy, скорость, загрузка EMA
-.venv/bin/python tools/infer_check.py --ckpt runs/qwen38-moe-2b/step-4000
+.venv/bin/python tools/infer_check.py --ckpt runs/papai0.2-moe-2b/step-4000
 .venv/bin/python tools/infer_check.py --random   # без чекпоинта, крошечная модель
 
-# генерация (по умолчанию — последний чекпоинт из runs/qwen38-moe-2b)
+# генерация (по умолчанию — последний чекпоинт из runs/papai0.2-moe-2b)
 .venv/bin/python tools/generate.py --prompt "Москва — столица"
-.venv/bin/python tools/generate.py --ckpt runs/qwen38-moe-2b/step-4000 \
+.venv/bin/python tools/generate.py --ckpt runs/papai0.2-moe-2b/step-4000 \
     --prompt "Нейросети — это" --temperature 0 --max-new-tokens 64
 
 # perplexity/loss на eval-корпусе или своём тексте

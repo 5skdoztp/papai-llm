@@ -305,10 +305,16 @@ def test_ple_forward_backward_step():
     assert yb.dtype == torch.bfloat16, f"PLE вернул {yb.dtype}, ожидался bf16"
     ple.to(torch.float32)
 
-    # вклад PLE виден и конечен
-    contrib = model.pop_ple_contribution()
-    assert contrib is not None and math.isfinite(contrib) and contrib > 0
-    assert model.pop_ple_contribution() is None  # сбросился
+    # вклад PLE виден и конечен: ratio + абсолютные rms для лога
+    stats = model.pop_ple_stats()
+    assert stats is not None
+    assert math.isfinite(stats["ratio"]) and stats["ratio"] > 0
+    assert math.isfinite(stats["out_rms"]) and stats["out_rms"] > 0
+    assert math.isfinite(stats["in_rms"]) and stats["in_rms"] > 0
+    assert stats["n"] > 0
+    assert model.pop_ple_stats() is None  # сбросился
+    # старый API продолжает работать
+    assert model.pop_ple_contribution() is None
 
     # PLE-параметры не в основном оптимизаторе, а в engram_opt
     groups = model.trainable_groups(0.1)

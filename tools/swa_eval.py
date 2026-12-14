@@ -13,7 +13,7 @@
     # фоновый режим: проверять раз в час и мерить каждые +10k шагов
     .venv/bin/python tools/swa_eval.py --watch --interval 3600 --min-step-delta 10000
 
-Результаты дописываются в runs/qwen38-moe-2b/swa_eval.log.
+Результаты дописываются в runs/papai0.2-moe-2b/swa_eval.log.
 """
 
 import os
@@ -193,7 +193,7 @@ def last_logged_step(out: str) -> int:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--run-dir", default="runs/qwen38-moe-2b")
+    ap.add_argument("--run-dir", default="runs/papai0.2-moe-2b")
     ap.add_argument("--last", type=int, default=3, help="сколько последних чекпоинтов усреднять")
     ap.add_argument("--min-gap", type=int, default=100,
                     help="не брать чекпоинты ближе N шагов (STOP-двойники)")
@@ -207,7 +207,7 @@ def main():
     ap.add_argument("--no-fla", action="store_true")
     ap.add_argument("--compare-raw", action="store_true",
                     help="посчитать ещё и последний raw-чекпоинт на том же срезе")
-    ap.add_argument("--out", default="runs/qwen38-moe-2b/swa_eval.log")
+    ap.add_argument("--out", default="runs/papai0.2-moe-2b/swa_eval.log")
     ap.add_argument("--watch", action="store_true")
     ap.add_argument("--interval", type=int, default=3600, help="период проверки, сек")
     ap.add_argument("--min-step-delta", type=int, default=10_000,

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Убирает MTP-головы из чекпоинта, сохраняя веса и состояния оптимизатора.
 
-    .venv/bin/python tools/drop_mtp.py runs/qwen38-moe-2b/step-73435 \
+    .venv/bin/python tools/drop_mtp.py runs/papai0.2-moe-2b/step-73435 \
         --seq-len 16384 --accum 4
 
 Создаёт рядом `<src>-nomtp` с model.pt/config.json, совместимый с моделью без

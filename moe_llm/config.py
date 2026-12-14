@@ -238,7 +238,7 @@ class TrainConfig:
 
     # оптимизация
     optimizer: str = "int8_adamw"
-    lr: float = 1.0e-3
+    lr: float = 1.5e-3
     min_lr: float = 1.0e-4
     weight_decay: float = 0.1
     betas: tuple[float, float] = (0.9, 0.95)
@@ -257,16 +257,15 @@ class TrainConfig:
                                     # но выброс 100+ (шаг 83.4k уронил модель)
                                     # срезается до безопасного шага
     agc_log_spike: float = 5.0     # печатать top-3 тензоров при gn выше порога
-    warmup_steps: int = 2000      # 131M токенов при 64k/шаг
+    warmup_steps: int = 1000
 
     # engram / PLE: свой LR у таблицы (она стартует с нуля, даже если остов
     # уже обучен) и мягкий прогрев, чтобы первые шаги не дёрнули таблицу.
     # lr таблицы масштабируется тем же косинусом, что и основной.
     engram_lr: float = 5.0e-4
     engram_warmup_steps: int = 1000
-    engram_eps: float = 1e-8    # 64k токенов/шаг (8192 x 8). До 54.5k шли по 32k, дальше по 64k:
-    # 54.5k*32k + (125k-54.5k)*64k ≈ 6.3B токенов суммарно.
-    max_steps: int = 140_000
+    engram_eps: float = 1e-8
+    max_steps: int = 76_000
     seed: int = 1234
 
     # смешанная точность / память
@@ -293,7 +292,7 @@ class TrainConfig:
     ema_update_every: int = 20  # перенос весов на CPU дорогой, каждый шаг не нужен
 
     # журналирование и чекпоинты
-    log_interval: int = 20
+    log_interval: int = 10
     eval_interval: int = 500
     # Eval намеренно считаем на 4096: те же окна, что и во всей истории
     # (Random(42) + seq_len), поэтому цифры сравнимы, и вдвое меньше памяти.
@@ -301,7 +300,7 @@ class TrainConfig:
     eval_batches: int = 100
     save_interval: int = 500     # ~3 ч при 64k/шаг и 6k tok/s
     keep_last: int = 5
-    output_dir: str = "runs/qwen38-moe-2b"
+    output_dir: str = "runs/papai0.2-moe-2b"
     block_size_cache_mb: int = 8192
 
     def to_dict(self) -> dict:

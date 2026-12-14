@@ -10,7 +10,7 @@
   6. скорость генерации.
 
     # реальный чекпоинт
-    .venv/bin/python tools/infer_check.py --ckpt runs/qwen38-moe-2b/step-4000
+    .venv/bin/python tools/infer_check.py --ckpt runs/papai0.2-moe-2b/step-4000
 
     # проверка самого скрипта без обучения (крошечная случайная модель)
     .venv/bin/python tools/infer_check.py --random

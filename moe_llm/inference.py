@@ -40,7 +40,7 @@ def _is_engram_key(name: str) -> bool:
 
 # ---------------------------------------------------------------- чекпоинты
 def resolve_ckpt(path: str | Path | None,
-                 default_dir: str | Path = "runs/qwen38-moe-2b") -> Path:
+                 default_dir: str | Path = "runs/papai0.2-moe-2b") -> Path:
     """Принимает model.pt, папку step-*/ или корень runs — возвращает model.pt."""
     p = Path(path) if path else Path(default_dir)
     if p.is_file():
@@ -61,7 +61,7 @@ def resolve_ckpt(path: str | Path | None,
 
 def load_model(ckpt: str | Path | None = None, device: str = "cuda",
                dtype: str = "bfloat16", use_ema: bool = False,
-               default_dir: str | Path = "runs/qwen38-moe-2b"):
+               default_dir: str | Path = "runs/papai0.2-moe-2b"):
     """Загружает QwenMoE из чекпоинта. Возвращает (model, cfg, meta)."""
     path = resolve_ckpt(ckpt, default_dir)
     if device == "cuda" and not torch.cuda.is_available():

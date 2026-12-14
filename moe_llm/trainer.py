@@ -463,8 +463,21 @@ class Trainer:
                 agc = ""
                 if cl is not None:
                     agc = f"  agc {cl['clipped']}  mx {cl['max_ratio']:.4f}"
-                eng = self.model.pop_ple_contribution()
-                eng_s = f"  eng {eng*100:.2f}%" if eng is not None else ""
+                eng_stats = self.model.pop_ple_stats()
+                eng_s = ""
+                if eng_stats is not None:
+                    # ratio — rms(PLE out)/rms(x); абсолютные нормы показывают,
+                    # что именно изменилось: сам PLE или residual под ним.
+                    eng_s = (
+                        f"  eng {eng_stats['ratio']*100:.2f}%"
+                        f"  eng_o {eng_stats['out_rms']:.3f}"
+                        f"  eng_x {eng_stats['in_rms']:.3f}"
+                    )
+                if self.model.engram is not None:
+                    eng_s += (
+                        f"  eng_lr {self._engram_lr:.2e}"
+                        f"  eng_rows {self.engram_touched}"
+                    )
                 print(
                     f"step {self.step:>7}/{tc.max_steps}  loss {stats['loss']:.4f}  "
                     f"lr {lr:.2e}  tok/s {tps/1000:.1f}k  load_ent {ent:.3f}  "

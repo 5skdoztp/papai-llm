@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Генерация текста обученным чекпоинтом.
 
-    # последний чекпоинт из runs/qwen38-moe-2b
+    # последний чекпоинт из runs/papai0.2-moe-2b
     .venv/bin/python tools/generate.py --prompt "Москва — столица"
 
     # конкретный шаг, жадная генерация
-    .venv/bin/python tools/generate.py --ckpt runs/qwen38-moe-2b/step-4000 \
+    .venv/bin/python tools/generate.py --ckpt runs/papai0.2-moe-2b/step-4000 \
         --prompt "Нейросети — это" --temperature 0 --max-new-tokens 64
 
     # EMA-веса (если сохранялись) и промпт из stdin
