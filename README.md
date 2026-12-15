@@ -67,13 +67,14 @@ systemctl --user stop llama-server   # или kill <pid>
 ## Полный прогон
 
 ```bash
-# 1. BPE 64k на ~1.2B символов (один раз, ~20 мин)
-.venv/bin/python -u tools/build_tokenizer.py --tokens 300000000 --out data/ru/bpe-64k.json
+# 1. BPE 64k на ~1.2B символов из trainmix (одиночные цифры + мат. символы)
+.venv/bin/python -u tools/build_tokenizer_math.py --tokens 300000000 \
+    --out data/ru/bpe-64k-math.json
 
 # 2. корпус: цель 30B токенов (фактически ~17–20B: Habr/Wiki кончаются
 #    раньше бюджета) — ~3–4 ч, ~35–40 ГБ на диске
 .venv/bin/python -u tools/build_corpus.py --tokens 30000000000 \
-    --tokenizer data/ru/bpe-64k.json --out-prefix data/ru/train
+    --tokenizer data/ru/bpe-64k-math.json --out-prefix data/ru/train
 
 # 3. тест на реальном корпусе: 250 шагов (~12 мин), отдельная папка
 .venv/bin/python -u train.py --steps 250 --output-dir runs/test-250

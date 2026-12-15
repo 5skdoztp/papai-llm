@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Токенизация корпусов в uint16-бинарники для обучения.
 
-    python3 tools/build_corpus.py --tokens 500000000 --tokenizer data/ru/bpe-64k.json \
+    python3 tools/build_corpus.py --tokens 500000000 --tokenizer data/ru/bpe-64k-math.json \
         --out-prefix data/ru/train
 
 Создаёт train.bin + eval.bin (последние 0.1% — в eval, источники те же).
@@ -19,7 +19,7 @@ from moe_llm.data import DEFAULT_SOURCES, load_tokenizer, tokenize_corpus  # noq
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tokens", type=int, default=500_000_000, help="итого токенов (train+eval)")
-    ap.add_argument("--tokenizer", default="data/ru/bpe-64k.json")
+    ap.add_argument("--tokenizer", default="data/ru/bpe-64k-math.json")
     ap.add_argument("--out-prefix", default="data/ru/train")
     ap.add_argument("--eval-frac", type=float, default=0.001)
     ap.add_argument("--seed", type=int, default=0)

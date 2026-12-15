@@ -74,7 +74,7 @@ def tiny_random_model(device: str, dtype: str):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default=None)
-    ap.add_argument("--tokenizer", default="data/ru/bpe-64k.json")
+    ap.add_argument("--tokenizer", default="data/ru/bpe-64k-math.json")
     ap.add_argument("--random", action="store_true",
                     help="крошечная случайная модель (проверка без обучения)")
     ap.add_argument("--prompt", default="Искусственный интеллект — это")

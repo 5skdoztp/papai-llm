@@ -2,7 +2,7 @@
 """Loss/perplexity чекпоинта на тексте или eval-бинарнике.
 
     # на clean held-out (uint16 .bin из tools/build_heldout_eval.py)
-    .venv/bin/python tools/perplexity.py --eval-bin data/ru/heldout_fw2.bin
+    .venv/bin/python tools/perplexity.py --eval-bin data/ru/heldout_fw2-math.bin
 
     # на своём тексте
     .venv/bin/python tools/perplexity.py --text-file README.md --limit-tokens 200000
@@ -94,7 +94,7 @@ def read_tokens(args, tok) -> tuple[np.ndarray, str]:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default=None)
-    ap.add_argument("--tokenizer", default="data/ru/bpe-64k.json")
+    ap.add_argument("--tokenizer", default="data/ru/bpe-64k-math.json")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--eval-bin", default=None,
                      help="uint16-бинарник (train_eval.bin)")

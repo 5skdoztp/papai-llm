@@ -7,7 +7,7 @@ FineWeb2-HQ огромен (~57B токенов), а train взял только
 в перемешанном порядке seed=0. Файлы после отсечки — чистый held-out.
 
     # 50M токенов из 25 файлов, равномерно между индексами 500 и 1200
-    .venv/bin/python tools/build_heldout_eval.py --out data/ru/heldout_fw2.bin
+    .venv/bin/python tools/build_heldout_eval.py --out data/ru/heldout_fw2-math.bin
 
     # быстрая проверка на 5M
     .venv/bin/python tools/build_heldout_eval.py --tokens 5000000 --out /tmp/heldout.bin
@@ -38,7 +38,7 @@ FW2_ROOT = (
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default="data/ru/heldout_fw2.bin")
+    ap.add_argument("--out", default="data/ru/heldout_fw2-math.bin")
     ap.add_argument("--tokens", type=int, default=50_000_000)
     ap.add_argument("--files", type=int, default=25, help="сколько файлов взять")
     ap.add_argument("--start-index", type=int, default=500,
@@ -46,7 +46,7 @@ def main():
     ap.add_argument("--end-index", type=int, default=1200)
     ap.add_argument("--chunk", type=int, default=2048,
                     help="размер round-robin чанка (чтобы срез покрывал все файлы)")
-    ap.add_argument("--tokenizer", default="data/ru/bpe-64k.json")
+    ap.add_argument("--tokenizer", default="data/ru/bpe-64k-math.json")
     ap.add_argument("--fw2-root", default=FW2_ROOT)
     ap.add_argument("--seed", type=int, default=0, help="seed перемешивания файлов")
     args = ap.parse_args()
@@ -108,6 +108,7 @@ def main():
         "file_indices_seed0": idxs,
         "chunk": args.chunk,
         "vocab_size": tok.get_vocab_size(),
+        "tokenizer": args.tokenizer,
     }
     out_path.with_suffix(".meta.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2)

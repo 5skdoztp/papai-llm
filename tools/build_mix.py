@@ -59,8 +59,8 @@ from moe_llm.data import (  # noqa: E402
 )
 
 RAW = Path("data/raw")
-OUT_DEFAULT = Path("data/corpus/mix")
-FINAL_DEFAULT = Path("data/corpus/trainmix.bin")
+OUT_DEFAULT = Path("data/corpus/mix-math")
+FINAL_DEFAULT = Path("data/corpus/trainmix-math.bin")
 HELDOUT_META = Path("data/ru/heldout_fw2.meta.json")
 
 # цели в токенах; масштабируются --scale
@@ -407,7 +407,9 @@ def main() -> int:
     )
     ap.add_argument("--out-dir", type=Path, default=OUT_DEFAULT)
     ap.add_argument("--final", type=Path, default=FINAL_DEFAULT)
-    ap.add_argument("--tokenizer", default="data/ru/bpe-64k.json")
+    ap.add_argument("--link", default="data/ru/trainmix-math.bin",
+                    help="симлинк на итоговый .bin (пустая строка — не создавать)")
+    ap.add_argument("--tokenizer", default="data/ru/bpe-64k-math.json")
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--batch", type=int, default=256)
     ap.add_argument("--quality-threshold", type=float, default=0.5,
@@ -493,6 +495,7 @@ def main() -> int:
         "target": sum(s.target for s in specs
                       if s.name in results),
         "vocab_size": tok.get_vocab_size(),
+        "tokenizer": args.tokenizer,
         "format": "uint16 LE, EOS=2",
         "quality_score_threshold": args.quality_threshold,
         "seed": args.seed,
@@ -513,12 +516,14 @@ def main() -> int:
 
     if not args.no_final:
         combine(shards, args.final, meta)
-        link = Path("data/ru/trainmix.bin")
-        if link.is_symlink() or link.exists():
-            if link.resolve() != args.final.resolve():
-                print(f"симлинк {link} уже существует — не трогаю", flush=True)
-        else:
-            link.symlink_to(args.final.resolve())
+        if args.link:
+            link = Path(args.link)
+            if link.is_symlink() or link.exists():
+                if link.resolve() != args.final.resolve():
+                    print(f"симлинк {link} уже существует — не трогаю", flush=True)
+            else:
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(args.final.resolve())
         print(f"готово: {args.final}", flush=True)
 
         if wanted is None and scale == 1.0:

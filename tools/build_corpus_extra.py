@@ -221,7 +221,7 @@ def merge(args) -> None:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-dir", default="data/corpus/extra")
-    ap.add_argument("--tokenizer", default="data/ru/bpe-64k.json")
+    ap.add_argument("--tokenizer", default="data/ru/bpe-64k-math.json")
     ap.add_argument("--target-tokens", type=int, default=18_291_000_000,
                     help="сколько всего токенов добрать (по умолчанию x2)")
     ap.add_argument("--skip-files", type=int, default=500,

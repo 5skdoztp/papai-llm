@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Просмотр документов в uint16-корпусе (trainmix.bin и подобных).
+"""Просмотр документов в uint16-корпусе (trainmix-math.bin и подобных).
 
 Формат корпуса (см. ``tools/build_corpus.py``): плоский поток uint16 LE,
 каждый документ заканчивается EOS (``</s>``, id 2). Метаданные лежат рядом
@@ -44,7 +44,7 @@ CHUNK = 1 << 26  # 64M токенов = 128 MB uint16
 
 
 def _meta_path(bin_path: Path) -> Path | None:
-    # data/ru/trainmix.bin — симлинк: метаданные лежат рядом с целью
+    # data/ru/trainmix-math.bin — симлинк: метаданные лежат рядом с целью
     candidates = [bin_path, bin_path.resolve()]
     for b in candidates:
         for p in (
@@ -199,9 +199,9 @@ def main() -> int:
         description="Показать документы из uint16-корпуса (EOS-разделитель).",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    ap.add_argument("bin", nargs="?", default="data/ru/trainmix.bin",
+    ap.add_argument("bin", nargs="?", default="data/ru/trainmix-math.bin",
                     help="путь к .bin")
-    ap.add_argument("--tokenizer", default="data/ru/bpe-64k.json")
+    ap.add_argument("--tokenizer", default="data/ru/bpe-64k-math.json")
     ap.add_argument("--eos", type=int, default=2, help="id разделителя </s>")
     ap.add_argument("--index", type=int, default=None,
                     help="номер документа с начала (0-based)")

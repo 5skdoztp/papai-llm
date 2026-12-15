@@ -197,7 +197,7 @@ def main():
     ap.add_argument("--last", type=int, default=3, help="сколько последних чекпоинтов усреднять")
     ap.add_argument("--min-gap", type=int, default=100,
                     help="не брать чекпоинты ближе N шагов (STOP-двойники)")
-    ap.add_argument("--eval-bin", default="data/ru/heldout_fw2.bin",
+    ap.add_argument("--eval-bin", default="data/ru/heldout_fw2-math.bin",
                     help="clean held-out (не train_eval.bin: он пересекается с train)")
     ap.add_argument("--limit-tokens", type=int, default=40_000,
                     help="фиксированный срез eval (CPU-замер должен быть быстрым)")

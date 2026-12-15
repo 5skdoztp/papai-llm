@@ -220,13 +220,15 @@ class TrainConfig:
     # данные
     # данные: готовые uint16-бинарники из tools/build_corpus.py
     # (имя "manifest" историческое — это не JSON, а путь к .bin)
-    # trainmix.bin — сбалансированный микс на 11.07B токенов:
+    # trainmix-math.bin — сбалансированный микс на ~11B токенов, перетокенизирован
+    # bpe-64k-math.json (только одиночные цифры 0-9 + мат. символы):
     # FineWeb2-HQ (quality_score >= 0.5) 45.2%, Librusec 22.8%,
     # Taiga (проза + новости) 15.8%, Wikipedia 11.7%, Habr 4.4%.
-    train_manifest: str = "data/ru/trainmix.bin"
+    train_manifest: str = "data/ru/trainmix-math.bin"
     # train_eval.bin собран из того же начала потоков, что и train.bin,
-    # поэтому он НЕ held-out. heldout_fw2.bin — файлы FineWeb2 после отсечки train.
-    eval_manifest: str = "data/ru/heldout_fw2.bin"
+    # поэтому он НЕ held-out. heldout_fw2-math.bin — файлы FineWeb2 после
+    # отсечки train (та же выборка файлов), перетокенизированные math-токенизатором.
+    eval_manifest: str = "data/ru/heldout_fw2-math.bin"
 
     # размеры батча (в токенах): seq_len * accum = токенов на шаг оптимизатора
     # Держим 64k токенов/шаг: seq 16384 x accum 4 (было 8192 x 8).

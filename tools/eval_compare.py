@@ -95,7 +95,7 @@ def evaluate(model: QwenMoE, cfg: ModelConfig, ds: MmapDataset, seq_len: int,
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpts", nargs="+", help="каталоги step-* или пути к model.pt")
-    ap.add_argument("--eval-bin", default="data/ru/heldout_fw2.bin")
+    ap.add_argument("--eval-bin", default="data/ru/heldout_fw2-math.bin")
     ap.add_argument("--seq-lens", default="4096")
     ap.add_argument("--tokens", type=int, default=410_000,
                     help="сколько токенов на каждую длину (окна кратные seq_len)")

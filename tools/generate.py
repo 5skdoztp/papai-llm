@@ -32,7 +32,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default=None,
                     help="model.pt, папка step-* или корень runs (по умолчанию — последний)")
-    ap.add_argument("--tokenizer", default="data/ru/bpe-64k.json")
+    ap.add_argument("--tokenizer", default="data/ru/bpe-64k-math.json")
     ap.add_argument("--prompt", default=None,
                     help="текст промпта; '-' — читать stdin")
     ap.add_argument("--prompt-file", default=None)
