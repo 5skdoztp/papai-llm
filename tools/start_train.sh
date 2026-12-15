@@ -2,7 +2,7 @@
 # Перезапуск предобучения (seq 16384, accum 4, MTP off) в фоне.
 #
 #   tools/start_train.sh                                   # продолжить с последнего
-#   tools/start_train.sh runs/papai0.2-moe-2b/step-73435-nomtp/model.pt
+#   tools/start_train.sh runs/papai03-moe-2b/step-73435-nomtp/model.pt
 #
 # Явный путь можно указать после миграции чекпоинта без MTP. Раньше это было
 # обязательно: latest_ckpt() не различал step-73435 и step-73435-nomtp. Теперь
@@ -10,7 +10,7 @@
 # но явный путь всё равно безопаснее.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-OUT=runs/papai0.2-moe-2b
+OUT=runs/papai03-moe-2b
 INIT=${1:-}
 
 mkdir -p "$OUT"
@@ -26,6 +26,7 @@ if [ -n "$INIT" ]; then
 else
   EXTRA=(--resume)
 fi
+EXTRA+=(--output-dir "$OUT")
 # PLE-таблица (n-граммы в RAM). Нужен при каждом resume: train.py собирает
 # конфиг из кода, а не из config.json чекпоинта. Вариант один — Qwen4 PLE.
 EXTRA+=(--engram)

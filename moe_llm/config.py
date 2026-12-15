@@ -240,7 +240,7 @@ class TrainConfig:
 
     # оптимизация
     optimizer: str = "int8_adamw"
-    lr: float = 1.5e-3
+    lr: float = 1.3e-3
     min_lr: float = 1.0e-4
     weight_decay: float = 0.1
     betas: tuple[float, float] = (0.9, 0.95)
@@ -259,7 +259,7 @@ class TrainConfig:
                                     # но выброс 100+ (шаг 83.4k уронил модель)
                                     # срезается до безопасного шага
     agc_log_spike: float = 5.0     # печатать top-3 тензоров при gn выше порога
-    warmup_steps: int = 1000
+    warmup_steps: int = 700
 
     # engram / PLE: свой LR у таблицы (она стартует с нуля, даже если остов
     # уже обучен) и мягкий прогрев, чтобы первые шаги не дёрнули таблицу.
@@ -302,7 +302,7 @@ class TrainConfig:
     eval_batches: int = 100
     save_interval: int = 500     # ~3 ч при 64k/шаг и 6k tok/s
     keep_last: int = 5
-    output_dir: str = "runs/papai0.2-moe-2b"
+    output_dir: str = "runs/papai03-moe-2b"
     block_size_cache_mb: int = 8192
 
     def to_dict(self) -> dict:
