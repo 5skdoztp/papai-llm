@@ -22,6 +22,8 @@ class ModelConfig:
     rms_norm_eps: float = 1e-6
     rope_theta: float = 1_000_000.0
     max_position_embeddings: int = 16384
+    # Множитель к стандартному масштабу SDPA 1/sqrt(head_dim).
+    # 1.0 — обычное внимание; значение не заменяет стандартный масштаб.
     attention_scaling: float = 1.0
 
     # -------- полносвязное внимание (GQA + гейт выхода) --------

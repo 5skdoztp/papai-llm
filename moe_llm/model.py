@@ -113,6 +113,10 @@ class GatedAttention(nn.Module):
         self.k_norm = RMSNorm(self.hd, cfg.rms_norm_eps)
         self.rope = Rotary(self.hd, cfg.rope_theta, cfg.max_position_embeddings)
         self.repeats = self.nh // self.nkv
+        # attention_scaling — множитель к стандартному 1/sqrt(head_dim).
+        # Передавать его в SDPA напрямую нельзя: scale=1.0 отключает
+        # нормировку и делает логиты внимания в sqrt(head_dim) раз больше.
+        self.attn_scale = cfg.attention_scaling * self.hd ** -0.5
 
     def forward(self, x: Tensor, positions: Tensor, mask: Tensor | None = None) -> Tensor:
         B, T, _ = x.shape
@@ -136,7 +140,7 @@ class GatedAttention(nn.Module):
             v = v.repeat_interleave(self.repeats, dim=1)
 
         o = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=mask, is_causal=mask is None, scale=self.cfg.attention_scaling
+            q, k, v, attn_mask=mask, is_causal=mask is None, scale=self.attn_scale
         )
         o = o.transpose(1, 2).reshape(B, T, self.q_dim)
         if gate_g is not None:
