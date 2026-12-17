@@ -148,6 +148,35 @@ def check_router_scale_robust():
     print("OK: роутинг устойчив к дрейфу уровня логитов")
 
 
+def check_grouped_mm_fallback():
+    """Неподдерживаемый alignment -> fallback-цикл, но математика та же."""
+    from moe_llm.model import _can_use_grouped_mm, _grouped_mm
+
+    torch.manual_seed(1)
+    M, K, N, E = 10, 10, 18, 4  # K=10 не кратен выравниванию 16 байт для fp32
+    x = torch.randn(M, K, requires_grad=True)
+    w = torch.randn(E, N, K, requires_grad=True)  # (E,K,N) после transpose
+    offs = torch.tensor([2, 2, 5, 10], dtype=torch.int32)
+    wt = w.transpose(1, 2)
+    assert not _can_use_grouped_mm(x, wt, offs)
+    out = _grouped_mm(x, wt, offs)
+
+    xr = x.detach().clone().requires_grad_()
+    wr = w.detach().clone().requires_grad_()
+    parts = []
+    starts = [0, 2, 2, 5]
+    for e, (s, t) in enumerate(zip(starts, offs.tolist())):
+        if t > s:
+            parts.append(xr[s:t] @ wr[e].T)
+    ref = torch.cat(parts, dim=0)
+    assert torch.allclose(out, ref, atol=1e-6), (out - ref).abs().max()
+    mask = torch.randn_like(out)
+    (out * mask).sum().backward()
+    (ref * mask).sum().backward()
+    assert torch.allclose(x.grad, xr.grad, atol=1e-5)
+    assert torch.allclose(w.grad, wr.grad, atol=1e-5)
+
+
 def main():
     check(train=True)   # capacity/drop путь
     check(train=False)  # dropless eval
@@ -156,7 +185,8 @@ def main():
         check(train=True, chunk=chunk, down_chunk=down)
         check(train=False, chunk=chunk, down_chunk=down)
     check_router_scale_robust()
-    print("OK: MoE grouped forward == reference (train + eval, down-чанки)")
+    check_grouped_mm_fallback()
+    print("OK: MoE grouped forward == reference (train + eval, fallback)")
 
 
 if __name__ == "__main__":

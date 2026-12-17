@@ -347,11 +347,82 @@ class Experts(nn.Module):
         return h @ self.down.transpose(1, 2)
 
 
+def _valid_grouped_mm_stride(mat: Tensor) -> bool:
+    """Строки/матрицы выровнены под 16-байтовые TMA-требования _grouped_mm."""
+    end = mat.dim() - 1
+    align = 16 // mat.element_size()
+    s, sz = mat.stride(), mat.shape
+    if s[end - 1] == 1 and s[end] >= max(1, sz[end - 1]):
+        return s[end] % align == 0
+    if s[end] == 1 and s[end - 1] >= max(1, sz[end]):
+        return s[end - 1] % align == 0
+    return False
+
+
+def _can_use_grouped_mm(x: Tensor, weight: Tensor, offs: Tensor) -> bool:
+    """Можно ли позвать torch._grouped_mm на (M,K) x (E,K,N) с offs int32."""
+    if not hasattr(torch, "_grouped_mm"):
+        return False
+    if x.dim() != 2 or weight.dim() != 3 or offs.dim() != 1:
+        return False
+    if offs.dtype != torch.int32 or not offs.is_contiguous():
+        return False
+    if x.device != weight.device or x.device != offs.device:
+        return False
+    if x.device.type not in ("cpu", "cuda"):
+        return False
+    if x.dtype != weight.dtype or x.size(1) != weight.size(1):
+        return False
+    if offs.size(0) != weight.size(0) or x.numel() == 0:
+        return False
+    if x.device.type == "cuda":
+        # CUDA-кернел _grouped_mm в torch 2.9 рассчитан на bf16 и SM80+.
+        if x.dtype != torch.bfloat16:
+            return False
+        if torch.cuda.get_device_capability(x.device)[0] < 8:
+            return False
+    elif x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return False
+    if x.data_ptr() % 16 != 0 or weight.data_ptr() % 16 != 0:
+        return False
+    return _valid_grouped_mm_stride(x) and _valid_grouped_mm_stride(weight)
+
+
+def _grouped_mm_fallback(x: Tensor, weight: Tensor, offs: Tensor) -> Tensor:
+    """Запасной путь без padding: матмул по каждому непустому эксперту."""
+    M, N = x.shape[0], weight.shape[2]
+    if M == 0:
+        return x.new_empty((0, N))
+    outs: list[Tensor] = []
+    start = 0
+    # Единственная синхронизация с GPU в fallback (в горячем пути её нет).
+    for e, end in enumerate(offs.tolist()):
+        if end > start:
+            outs.append(x[start:end] @ weight[e])
+        start = end
+    if not outs:
+        return x.new_empty((0, N))
+    if len(outs) == 1:
+        return outs[0]
+    return torch.cat(outs, dim=0)
+
+
+def _grouped_mm(x: Tensor, weight: Tensor, offs: Tensor) -> Tensor:
+    """(M,K) x (E,K,N) по группам из offs (кумулятивные концы, int32)."""
+    if x.dtype != weight.dtype:
+        x = x.to(weight.dtype)
+    if _can_use_grouped_mm(x, weight, offs):
+        return torch._grouped_mm(x, weight, offs=offs)
+    return _grouped_mm_fallback(x, weight, offs)
+
+
 class MoEBlock(nn.Module):
     """Sigmoid-роутер с loss-free балансировкой (bias-коррекция) + общий эксперт.
 
-    Топ-k экспертов считаются группированным bmm с паддингом до max-заполненности:
-    быстрее, чем цикл по сотням экспертов, при умеренной переплате по памяти.
+    Топ-k экспертов считаются одним torch._grouped_mm по отсортированным
+    токенам (offs — кумулятивные счётчики экспертов): без padded-буферов и
+    переплаты по памяти/вычислениям; при неподдерживаемом dtype/устройстве
+    используется цикл по непустым экспертам.
     """
 
     def __init__(self, cfg: ModelConfig):
@@ -463,54 +534,27 @@ class MoEBlock(nn.Module):
         dropped = 1.0 - keep.float().mean()
         order, sorted_ids = order[keep], sorted_ids[keep]
         counts = counts.clamp_max(cap)
-        maxc = cap
 
-        starts = counts.cumsum(0) - counts
-        pos = torch.arange(sorted_ids.numel(), device=x.device) - starts.repeat_interleave(counts)
-
+        # Кумулятивные границы экспертов для _grouped_mm (int32, без .tolist()).
+        offs = counts.cumsum(0).to(torch.int32)
         src = order.div(k, rounding_mode="floor")
-        w_sorted = w.reshape(-1)[order]              # (n*k,) веса в порядке сортировки
+        w_sorted = w.reshape(-1)[order]              # (n_kept,) веса в порядке сортировки
 
-        # Эксперты считаем группами. Раньше строились буферы на весь батч:
-        # padded/out (E*maxc, H) ~ 0.4 ГиБ каждый при seq 8192, плюс rep и
-        # gather ещё по 0.2 ГиБ — на 16 ГБ это и давало OOM. Групповой проход
-        # держит только (group*maxc, H); строки экспертов уже отсортированы,
-        # поэтому границы группы — это просто префиксные суммы counts.
         acc = torch.zeros_like(x2d)
-        group = cfg.moe_expert_chunk if cfg.moe_expert_chunk > 0 else cfg.num_experts
-        dchunk = getattr(cfg, "moe_down_chunk", 0) or group
-        bounds = torch.cat((counts.new_zeros(1), counts.cumsum(0))).tolist()
-        for e0 in range(0, cfg.num_experts, group):
-            e1 = min(e0 + group, cfg.num_experts)
-            lo, hi = bounds[e0], bounds[e1]
-            if hi == lo:
-                continue
-            g = e1 - e0
-            sub_src = src[lo:hi]
-            sub_w = w_sorted[lo:hi]
-            # локальный слот внутри группы: (эксперт - e0) * maxc + позиция
-            local = (sorted_ids[lo:hi] - e0) * maxc + pos[lo:hi]
-            x_sub = x2d[sub_src]                      # (m, H)
-            padded = x_sub.new_zeros(g * maxc, H)
-            padded[local] = x_sub
-            p3 = padded.view(g, maxc, H)
-            # gate/up — на всю группу (крупный bmm), down — подгруппами:
-            # полный (g*maxc, H) ~0.4 ГиБ при seq 16384, а gather по нему
-            # добавляет ещё столько же; на пике рекомпиляции это и был OOM.
-            h = F.silu(p3 @ self.experts.gate[e0:e1].transpose(1, 2)) * (
-                p3 @ self.experts.up[e0:e1].transpose(1, 2)
-            )                                          # (g, maxc, ffn)
-            for j0 in range(0, g, dchunk):
-                j1 = min(j0 + dchunk, g)
-                a, b = bounds[e0 + j0] - lo, bounds[e0 + j1] - lo
-                if b == a:
-                    continue
-                o = (
-                    h[j0:j1]
-                    @ self.experts.down[e0 + j0:e0 + j1].transpose(1, 2)
-                ).reshape(-1, H)                  # ((j1-j0)*maxc, H)
-                o = o[local[a:b] - j0 * maxc] * sub_w[a:b].unsqueeze(-1)
-                acc.index_add_(0, sub_src[a:b], o.to(acc.dtype))
+        if sorted_ids.numel() > 0:
+            # Строки уже сгруппированы по экспертам; grouped_mm считает только
+            # реальные токены (никаких padded-буферов E*maxc).
+            x_sorted = x2d[src].contiguous()
+            gate = _grouped_mm(
+                x_sorted, self.experts.gate.transpose(1, 2), offs
+            )
+            up = _grouped_mm(
+                x_sorted, self.experts.up.transpose(1, 2), offs
+            )
+            h = F.silu(gate) * up
+            o = _grouped_mm(h, self.experts.down.transpose(1, 2), offs)
+            o = o * w_sorted.unsqueeze(-1)
+            acc.index_add_(0, src, o.to(acc.dtype))
 
         for e in self.shared:
             acc = acc + e(x2d)
@@ -688,10 +732,10 @@ class MTPHead(nn.Module):
 
 
 # Чанк CE: логиты (chunk, vocab) в bf16 + fp32-копия внутри log_softmax.
-# 256 при vocab 65536 — ~32 МиБ bf16 против ~64 МиБ при 512; на seq 16384
-# разница заметна на пике, а скорость почти не меняется (словарь читается
-# из кэша L2 независимо от размера чанка).
-_CE_CHUNK = 256
+# 1024 при vocab 65536 — ~128 МиБ bf16 / ~256 МиБ fp32 на пике; меньше
+# запусков ядер и заметно полнее GEMM, чем при 256. На seq 8192 после
+# grouped_mm этот пик помещается в 16 ГиБ (граница проверяется бенчем).
+_CE_CHUNK = 1024
 
 
 def _ce_chunk(hidden: Tensor, weight: Tensor, labels: Tensor,
@@ -719,8 +763,9 @@ def chunked_cross_entropy(hidden: Tensor, weight: Tensor, labels: Tensor,
         hc = h[s:s + chunk]
         yc = y[s:s + chunk]
         if use_ckpt:
+            # CE детерминирован: RNG-состояние для recompute не нужно.
             l = checkpoint(_ce_chunk, hc, weight, yc, ignore_index,
-                           use_reentrant=False)
+                           use_reentrant=False, preserve_rng_state=False)
         else:
             l = _ce_chunk(hc, weight, yc, ignore_index)
         total = total + l.float()

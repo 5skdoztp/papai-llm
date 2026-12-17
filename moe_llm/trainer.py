@@ -313,13 +313,16 @@ class Trainer:
         tc = self.tc
         self.model.train()
         self.opt.zero_grad(set_to_none=True)
-        total_loss = 0.0
-        total_ce = 0.0
-        total_aux = 0.0
-        total_mtp = 0.0
+        ga = tc.gradient_accumulation_steps
+        # Статистики шага копим тензорами на устройстве и переносим на CPU
+        # один раз после цикла накопления (раньше было ~4 .item() на микробатч).
+        total_loss = torch.zeros((), device=self.device, dtype=torch.float32)
+        total_ce = torch.zeros((), device=self.device, dtype=torch.float32)
+        total_aux = torch.zeros((), device=self.device, dtype=torch.float32)
+        total_mtp = torch.zeros((), device=self.device, dtype=torch.float32)
+        total_drop = torch.zeros((), device=self.device, dtype=torch.float32)
         loads = None
-        drop = 0.0
-        for _ in range(tc.gradient_accumulation_steps):
+        for _ in range(ga):
             x, y = self._batch()
             with torch.autocast(self.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
                 # _saved_activations_on_cpu переносит сохранённые для backward
@@ -334,23 +337,35 @@ class Trainer:
             loss = out["loss"]
             # компоненты для диагностики спайков: чистый CE, вклад aux
             # (out["loss"] = CE + coef*mean(aux_losses)) и вклад MTP
-            ce = float(out["ce"].detach())
-            aux = float(out["loss"].detach()) - ce
-            mtp = 0.0
-            for name, l in out.get("mtp_losses", {}).items():
-                mtp += self.mc.mtp_loss_weight * float(l.detach())
-                loss = loss + self.mc.mtp_loss_weight * l
-            loss = loss / tc.gradient_accumulation_steps
+            ce_t = out["ce"].detach().float()
+            aux_t = out["loss"].detach().float() - ce_t
+            mtp_t = None
+            for _, l in out.get("mtp_losses", {}).items():
+                wl = self.mc.mtp_loss_weight * l
+                wl_d = wl.detach().float()
+                mtp_t = wl_d if mtp_t is None else mtp_t + wl_d
+                loss = loss + wl
+            loss_d = loss.detach().float()
+            loss = loss / ga
             loss.backward()
-            total_loss += loss.item()
-            total_ce += ce
-            total_aux += aux
-            total_mtp += mtp
-            drop += float(out["aux"]["drop"])
+            total_loss = total_loss + loss_d
+            total_ce = total_ce + ce_t
+            total_aux = total_aux + aux_t
+            if mtp_t is not None:
+                total_mtp = total_mtp + mtp_t
+            total_drop = total_drop + out["aux"]["drop"].detach().float()
             # усредняем загрузку экспертов по шагам накопления (по каждому слою)
             step_loads = torch.stack(out["aux"]["loads"]).detach()  # (L, E)
             loads = step_loads if loads is None else loads + step_loads
-        loads = loads / tc.gradient_accumulation_steps
+        loads = loads / ga
+        # один D2H-перенос всех скалярных статистик шага
+        loss_stat, ce_stat, aux_stat, mtp_stat, drop_stat = torch.stack((
+            total_loss / ga,
+            total_ce / ga,
+            total_aux / ga,
+            total_mtp / ga,
+            total_drop / ga,
+        )).tolist()
         # Клип. "global" — прежний clip_grad_norm_. "agc" — каждый тензор
         # (для MoE — каждый эксперт) ограничивается относительно ||p||, чтобы
         # выброс одного эксперта не масштабировал градиенты всей модели.
@@ -385,16 +400,15 @@ class Trainer:
         self.opt.zero_grad(set_to_none=True)
         if self.engram_opt is not None:
             self.engram_opt.zero_grad(set_to_none=True)
-        ga = tc.gradient_accumulation_steps
         return {
-            "loss": total_loss,
-            "ce": total_ce / ga,
-            "aux": total_aux / ga,
-            "mtp": total_mtp / ga,
+            "loss": loss_stat,
+            "ce": ce_stat,
+            "aux": aux_stat,
+            "mtp": mtp_stat,
             "grad_norm": float(grad_norm),
             "clip": clip,
             "loads": [loads[i] for i in range(loads.shape[0])],
-            "drop": drop / ga,
+            "drop": drop_stat,
         }
 
     # ---- eval ----

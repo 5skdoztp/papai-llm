@@ -76,16 +76,11 @@ class ModelConfig:
     # худший случай по памяти). Поэтому снижать drop через capacity нельзя;
     # остаётся балансировка роутера (см. balance_update_rate).
     moe_capacity_factor: float = 2.0
-    # Эксперты считаем группами, чтобы пик (E, C, H) не съедал VRAM на длинном
-    # seq. На seq 16384 группа 28 и 56 дают одинаковые ~7.0k tok/s (bmm уже
-    # насыщен; замер до PLE), но 28 оставляет на ~0.13 ГиБ меньше пика.
-    # В PLE-прогоне start_train.sh переопределяет на 24 (--moe-expert-chunk 24),
-    # чтобы оставить запас под PLE. 0 — без чанкования.
+    # Исторические поля padded/bmm-пути: сейчас MoE считает экспертов одним
+    # torch._grouped_mm по реальным токенам (без padded-буферов), поэтому
+    # значения не влияют на forward. Оставлены для совместимости старых
+    # config.json/чекпоинтов и CLI-флагов.
     moe_expert_chunk: int = 28
-    # down-проекция экспертов считается подгруппами уже выбранной группы:
-    # (group*maxc, H) целиком при seq 16384 — ~0.4 ГиБ, плюс столько же на
-    # gather. Подгруппы режут пик рекомпиляции, не меняя математику.
-    # 0 — считать всю группу разом.
     moe_down_chunk: int = 8
     router_dtype_str: str = "float32"
 
@@ -244,12 +239,13 @@ class TrainConfig:
     eval_manifest: str = "data/ru/heldout_fw2-math.bin"
 
     # размеры батча (в токенах): seq_len * accum = токенов на шаг оптимизатора
-    # 131072 токена/шаг: seq 16384 x accum 8 (ранее 8192 x 8 = 64k).
-    # MTP выключен (num_mtp_layers=0) — он освобождает ~0.8 ГиБ, которых
-    # хватает на seq 16384, и ~25% compute на токен.
-    seq_len: int = 16384
+    # 131072 токена/шаг: seq 8192 x accum 16 (эффективный батч сохранён;
+    # ранее seq 16384 x accum 8). Короче seq — меньше пик активаций на 16 ГиБ,
+    # а grouped_mm убирает padded-переплату экспертов.
+    # MTP выключен (num_mtp_layers=0) — он освобождает ~0.8 ГиБ и ~25% compute.
+    seq_len: int = 8192
     micro_batch_seqs: int = 1
-    gradient_accumulation_steps: int = 8
+    gradient_accumulation_steps: int = 16
 
     # оптимизация
     optimizer: str = "int8_adamw"
@@ -287,11 +283,9 @@ class TrainConfig:
     dtype: str = "bfloat16"
     gradient_checkpointing: bool = True
     # Держать сохранённые для backward входы чекпоинт-сегментов в CPU RAM.
-    # На seq 16384 освобождает ~0.6 ГиБ. Раньше копии шли через
-    # torch.empty(pin_memory=True) на каждый тензор и резали скорость
-    # 7.0k -> 4.8k tok/s; сейчас буферы переиспользуются из пула
-    # (_PinnedBufferPool), поэтому опция снова дешёвая и по умолчанию
-    # включена для PLE в start_train.sh.
+    # На seq 16384 освобождало ~0.6 ГиБ, но стоило ~13% tok/s (D2H/H2D).
+    # После seq 8192 + grouped_mm пик помещается в 16 ГиБ без offload,
+    # поэтому по умолчанию выключено.
     offload_activations: bool = False
     torch_compile: bool = False
 
@@ -310,8 +304,8 @@ class TrainConfig:
     log_interval: int = 10
     eval_interval: int = 500
     # Eval намеренно считаем на 4096: те же окна, что и во всей истории
-    # (Random(42) + seq_len), поэтому цифры сравнимы, и в 4 раза меньше
-    # памяти, чем при обучении на seq 16384.
+    # (Random(42) + seq_len), поэтому цифры сравнимы, и вдвое меньше
+    # памяти, чем при обучении на seq 8192.
     eval_seq_len: int = 4096
     eval_batches: int = 100
     save_interval: int = 500     # ~4.2 ч при 131k токенов/шаг и ~4.4k tok/s

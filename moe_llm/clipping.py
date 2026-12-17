@@ -71,7 +71,8 @@ def adaptive_clip_grad_(named_parameters, clip_factor: float = 0.01,
     total_sq: Tensor | None = None
     clipped_t: Tensor | None = None
     total = 0
-    entries: list[tuple[str, Tensor, Tensor]] = []  # name, ratio, grad_norm
+    # name, max ratio, grad_norm при max ratio, индекс эксперта (None для 2D)
+    entries: list[tuple[str, Tensor, Tensor, Tensor | None]] = []
 
     for name, p in params:
         g = p.grad
@@ -98,8 +99,11 @@ def adaptive_clip_grad_(named_parameters, clip_factor: float = 0.01,
             scale = (clip_factor * pn / (gn + eps)).clamp(max=1.0)
             g.mul_(scale.reshape(n_exp, *([1] * (g.dim() - 1))))
             c = (scale < 1).sum()
-            idx = int(ratio.argmax().item())
-            entries.append((f"{name}[{idx}]", ratio[idx], gn[idx]))
+            # Без .item() на каждом эксперте: индексы/максимумы остаются на
+            # GPU, а на CPU переносим один раз в конце шага.
+            r_max, idx_t = ratio.max(dim=0)
+            g_max = gn.gather(0, idx_t.unsqueeze(0)).squeeze(0)
+            entries.append((name, r_max, g_max, idx_t))
         else:
             pn = _sum_sq(p).sqrt()
             gn = gsq.sqrt()
@@ -107,7 +111,7 @@ def adaptive_clip_grad_(named_parameters, clip_factor: float = 0.01,
             scale = (clip_factor * pn / (gn + eps)).clamp(max=1.0)
             g.mul_(scale)
             c = (scale < 1).to(torch.int64)
-            entries.append((name, ratio, gn))
+            entries.append((name, ratio, gn, None))
 
         clipped_t = c if clipped_t is None else clipped_t + c
 
@@ -119,14 +123,27 @@ def adaptive_clip_grad_(named_parameters, clip_factor: float = 0.01,
     max_name = ""
     if entries:
         r = torch.stack([e[1].float() for e in entries])
-        max_ratio = float(r.max().item())
-        max_name = entries[int(r.argmax().item())][0]
+        gn_s = torch.stack([e[2].float() for e in entries])
+        idx_s = torch.stack([
+            e[3] if e[3] is not None
+            else torch.zeros((), dtype=torch.int64, device=r.device)
+            for e in entries
+        ])
+        # Один перенос статистики на CPU (было по .item() на эксперта/тензор).
+        r_cpu, gn_cpu, idx_cpu = r.cpu(), gn_s.cpu(), idx_s.cpu()
+        max_i = int(r_cpu.argmax())
+        max_ratio = float(r_cpu[max_i])
+        max_name = entries[max_i][0]
+        if entries[max_i][3] is not None:
+            max_name = f"{max_name}[{int(idx_cpu[max_i])}]"
         k = min(top_k, len(entries))
-        idxs = torch.topk(r, k).indices.tolist()
-        top = [
-            (entries[i][0], float(entries[i][1].item()), float(entries[i][2].item()))
-            for i in idxs
-        ]
+        top_vals, top_idxs = torch.topk(r_cpu, k)
+        for j in range(k):
+            i = int(top_idxs[j])
+            nm = entries[i][0]
+            if entries[i][3] is not None:
+                nm = f"{nm}[{int(idx_cpu[i])}]"
+            top.append((nm, float(top_vals[j]), float(gn_cpu[i])))
 
     backstop_scale = 0.0
     clipped_norm = 0.0

@@ -35,10 +35,10 @@ def main():
     ap.add_argument("--accum", type=int, default=None)
     ap.add_argument("--mb", type=int, default=None, help="micro-batch (посл. в батче)")
     ap.add_argument("--moe-expert-chunk", type=int, default=None,
-                    help="переопределить moe_expert_chunk (память/скорость)")
+                    help="устаревшее поле padded-пути (сейчас ignored)")
     ap.add_argument("--offload-activations", action="store_true", default=None,
                     help="складывать сохранённые активации checkpoint-сегментов "
-                         "в CPU RAM (экономит ~0.5 ГиБ VRAM на seq 16384)")
+                         "в CPU RAM (экономит VRAM ценой скорости)")
     ap.add_argument("--no-fla", action="store_true", help="отключить Triton-ядро fla")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--resume", action="store_true")

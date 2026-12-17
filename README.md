@@ -80,14 +80,13 @@ systemctl --user stop llama-server   # или kill <pid>
 #    Wikipedia, Habr + math_synth) -> trainmix-math.bin
 .venv/bin/python -u tools/build_mix.py
 
-# 3. тест на реальном корпусе: 250 шагов (~2 ч), отдельная папка
+# 3. тест на реальном корпусе: 250 шагов (~1.2 ч), отдельная папка
 .venv/bin/python -u train.py --steps 250 --output-dir runs/test-250 \
-    --engram --moe-expert-chunk 24 --offload-activations
+    --engram
 
-# 4. полный прогон: seq 16384 x accum 8 = 131072 токена/шаг,
-#    76000 шагов ≈ 9.96B токенов, ~26 суток при ~4.4k tok/s.
-#    С PLE и флагами памяти — через start_train.sh (или явно --engram
-#    --moe-expert-chunk 24 --offload-activations).
+# 4. полный прогон: seq 8192 x accum 16 = 131072 токена/шаг,
+#    76000 шагов ≈ 9.96B токенов, ~15 суток при ~7.5k tok/s.
+#    С PLE — через start_train.sh (или явно --engram).
 tools/start_train.sh
 
 # продолжить после обрыва
@@ -165,13 +164,14 @@ train.py       — точка входа
 
 ## Память на 16 ГБ
 
-Текущая конфигурация: `seq_len=16384`, `accum=8`, PLE в RAM, offload активаций,
-`moe_expert_chunk=24`. По `nvidia-smi` реальный прогон занимает **~15.6 ГиБ из
-16 ГиБ**, свободного запаса почти нет; скорость — **~4.4–4.5k ток/с**. PLE-таблица
-(~1.61B параметров) живёт в CPU RAM: ~19.3 ГБ вместе с состояниями Adam и не
-входит в VRAM. В логе `mem 7.0/15.0G` — это `allocated/reserved` **после шага**
-(веса + оптимизатор); пик приходится на forward/backward, ориентируйтесь на
-`max_res` и `nvidia-smi`.
+Текущая конфигурация: `seq_len=8192`, `accum=16`, PLE в RAM, MoE на
+`torch._grouped_mm` (без padded-буферов), CE-чанк 1024, без offload активаций.
+По `nvidia-smi` реальный прогон занимает **~14 ГиБ из 16 ГиБ**; пик в бенче
+шага **13.2 / 13.9 ГиБ (alloc/reserved)**; скорость — **~7.4–7.6k ток/с**.
+PLE-таблица (~1.61B параметров) живёт в CPU RAM: ~19.3 ГБ вместе с состояниями
+Adam и не входит в VRAM. В логе `mem 7.0/13.7G` — это `allocated/reserved`
+**после шага** (веса + оптимизатор); пик приходится на forward/backward,
+ориентируйтесь на `max_res` и `nvidia-smi`.
 
 Исторический замер **smoke-модели** (`tools/smoke.py`, `vocab_size=8192`, старый
 конфиг с MTP; после отключения MTP текущая smoke-модель ~1.76B):
@@ -204,9 +204,10 @@ train.py       — точка входа
 | fla, seq 2048 × accum 4, mb=2, smoke 8k | 6.1–6.6k | 12.5 / 12.8 ГиБ |
 | fla, seq 1024 × accum 16, smoke 8k | 4.8–4.9k | 11.2 / 11.3 ГиБ |
 | реальная 64k, fla, seq 2048 × accum 8 (старый конфиг) | 5.1–5.2k | ~15.5 ГиБ (nvidia-smi) |
-| **реальная 64k + PLE, fla, seq 16384 × accum 8** | **4.4–4.5k** | **~15.6 ГиБ (nvidia-smi)** |
+| реальная 64k + PLE, fla, seq 16384 × accum 8 (до grouped_mm) | 4.4–4.5k | ~15.6 ГиБ (nvidia-smi) |
+| **реальная 64k + PLE, fla, seq 8192 × accum 16, grouped_mm + CE 1024** | **7.4–7.6k** | **13.2 / 13.9 ГиБ (alloc/reserved)** |
 
-При 4.4k tok/s 10B токенов ≈ **26 суток**. На текущем PLE-прогоне GPU занят
+При 7.5k tok/s 10B токенов ≈ **15 суток**. На текущем PLE-прогоне GPU занят
 на ~100%, так что одно ядро CPU — не узкое место. Узкое место torch-пути —
 Python-цикл по чанкам в Gated DeltaNet (~3000 мелких последовательных ядер на
 фазу); Triton-ядро `fla` (`flash-linear-attention`) включается автоматически на
