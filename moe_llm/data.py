@@ -1,9 +1,12 @@
 """Данные: чтение ru-корпусов, нормализация, токенизация, mmap-датасет.
 
-Источники (все — только русский):
+Источники для старого сборщика `tools/build_corpus.py` (все — только русский):
   * FineWeb2-HQ rus_Cyrl — локальные parquet (читаем только колонку text);
   * vypivshiy/habr      — arrow-шарды (text_markdown);
   * wikimedia/wikipedia 20231101.ru — arrow-шарды (text).
+
+Полный trainmix-math (FineWeb2, Librusec, Taiga, Wikipedia, Habr + math_synth)
+собирается `tools/build_mix.py`.
 
 Токенизация в uint16: vocab 65536 id'ов помещается, 2 байта/токен.
 """

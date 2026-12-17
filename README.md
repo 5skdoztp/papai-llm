@@ -1,10 +1,12 @@
 # moe-llm — препреобучение MoE 2B (архитектура в духе Qwen3-Next)
 
-Одна RTX 4070 (16 ГБ), bf16 + int8 AdamW без fp32 master, Gated DeltaNet +
-GQA, ultra-sparse MoE (112 экспертов, 8 активных + 1 общий), MTP-слой.
+Одна RTX 4070 Ti SUPER (16 ГБ), bf16 + int8 AdamW без fp32 master, Gated DeltaNet +
+GQA, ultra-sparse MoE (112 экспертов, 8 активных + 1 общий) и PLE-таблица n-грамм
+в CPU RAM. MTP-слой есть в коде, но по умолчанию выключен (`num_mtp_layers=0`).
 
-**Конфигурация:** 1.994B полных параметров / 0.399B активных (sparse ratio 5.0x).
-Проверка формул против реальных весов — `tests/test_param_count.py`.
+**Конфигурация:** 1.852B полных / 0.379B активных параметров на GPU (sparse ratio
+~4.9x, с PLE-проекциями) + PLE-таблица ~1.61B параметров в CPU RAM (в `total/active`
+не входит). Проверка формул против реальных весов — `tests/test_param_count.py`.
 
 ## Установка
 
@@ -37,14 +39,16 @@ systemctl --user stop llama-server   # или kill <pid>
 .venv/bin/python -u tools/smoke.py --seq-len 2048 --accum 8 --steps 25 --no-fla   # torch-цикл: 4.9k tok/s
 
 # 3. OOM?  уменьшить: --seq-len 1024 --accum 16  (4.9k tok/s, 11.3 GiB)
-#    У реальной 64k-модели те же настройки дают ~5.2k tok/s и ~15.5 ГиБ.
+#    У реальной 64k без PLE те же настройки давали ~5.2k tok/s и ~15.5 ГиБ;
+#    текущий PLE-прогон — ~4.4–4.5k tok/s и ~15.6 ГиБ (см. ниже).
 ```
 
 **Важно про короткие прогоны.** В первых ~50–100 шагах `load_ent` падает
 (0.99 → ~0.47), а `drop` доходит до ~83%: скрытые состояния временно
 схлопываются к общему направлению, и роутер перестаёт зависеть от входа.
-Это **транзиентная фаза**, а не деградация. Полная модель, 250 шагов
-(12 минут на 4070):
+Это **транзиентная фаза**, а не деградация. Таблица ниже — **исторический замер
+старой конфигурации** (≈16k токенов/шаг, до исправлений `attention_scaling` и
+маски документов); на текущем шаге 131072 токена 250 шагов занимают ~2 часа:
 
 | шаг | load_ent | drop | eval loss |
 |---|---|---|---|
@@ -55,53 +59,61 @@ systemctl --user stop llama-server   # или kill <pid>
 | 250 | 0.85 | 28% | **5.77** |
 
 Модель учится (eval loss падает далеко ниже униграммы), баланс восстанавливается.
-Поэтому судить о балансировке по 25 шагам нельзя — для проверки:
-`--steps 250` (≈12 мин). `eval loss` — чистый cross-entropy без aux/MTP и
+Поэтому судить о балансировке по 25 шагам нельзя — для проверки нужен прогон
+хотя бы на несколько сотен шагов. `eval loss` — чистый cross-entropy без aux/MTP и
 **без capacity-дропа** (дроп работает только в `model.train()`), поэтому он
 сопоставим с `tools/perplexity.py`. Числа из старых прогонов, где eval
 считался вместе с aux-loss, могут отличаться на ~0.01–0.05.
 
-`train_eval.bin` создаётся сборщиком корпуса **после** train-части, так что
-до завершения сборки `eval loss` в логе не появится — это нормально.
+`train_eval.bin` старого сборщика `build_corpus.py` создаётся **после** train-части,
+поэтому до завершения сборки `eval loss` в логе не появится. Текущий eval-корпус —
+`data/ru/heldout_fw2-math.bin` (held-out FineWeb2 после отсечки train).
 
 ## Полный прогон
 
 ```bash
-# 1. BPE 64k на ~1.2B символов из trainmix (одиночные цифры + мат. символы)
+# 1. BPE 64k из trainmix (одиночные цифры + мат. символы)
 .venv/bin/python -u tools/build_tokenizer_math.py --tokens 300000000 \
     --out data/ru/bpe-64k-math.json
 
-# 2. корпус: цель 30B токенов (фактически ~17–20B: Habr/Wiki кончаются
-#    раньше бюджета) — ~3–4 ч, ~35–40 ГБ на диске
-.venv/bin/python -u tools/build_corpus.py --tokens 30000000000 \
-    --tokenizer data/ru/bpe-64k-math.json --out-prefix data/ru/train
+# 2. сбалансированный корпус ~11B токенов (FineWeb2-HQ, Librusec, Taiga,
+#    Wikipedia, Habr + math_synth) -> trainmix-math.bin
+.venv/bin/python -u tools/build_mix.py
 
-# 3. тест на реальном корпусе: 250 шагов (~12 мин), отдельная папка
-.venv/bin/python -u train.py --steps 250 --output-dir runs/test-250
+# 3. тест на реальном корпусе: 250 шагов (~2 ч), отдельная папка
+.venv/bin/python -u train.py --steps 250 --output-dir runs/test-250 \
+    --engram --moe-expert-chunk 24 --offload-activations
 
-# 4. полный прогон (610k шагов × 16k токенов ≈ 10B токенов, ~2.5–3.5 недели)
-.venv/bin/python -u train.py
+# 4. полный прогон: seq 16384 x accum 8 = 131072 токена/шаг,
+#    76000 шагов ≈ 9.96B токенов, ~26 суток при ~4.4k tok/s.
+#    С PLE и флагами памяти — через start_train.sh (или явно --engram
+#    --moe-expert-chunk 24 --offload-activations).
+tools/start_train.sh
 
 # продолжить после обрыва
-.venv/bin/python -u train.py --resume
+tools/start_train.sh
 
 # мягкая остановка: сохраняет чекпоинт на текущем шаге и выходит
-touch runs/papai0.2-moe-2b/STOP
-rm runs/papai0.2-moe-2b/STOP      # обязательно убрать перед --resume
+touch runs/papai03-moe-2b/STOP
+rm runs/papai03-moe-2b/STOP      # обязательно убрать перед --resume
 ```
 
 Чекпоинты пишутся атомарно (`model.pt.tmp` → `os.replace`), поэтому kill
 во время сохранения не оставляет битый `model.pt`; `latest_ckpt` при этом
 берёт ближайший целый чекпоинт.
 
-Оценка времени: 30B токенов ≈ 1.9M шагов; при ~5–6k tok/s это ~2 месяца —
-для 4070 реалистичный полный ран **10B токенов** (~2.5–3.5 недели). Корпус
-больше корпуса не вредит, но дообучить всегда успеем.
+Оценка времени: 10B токенов при ~4.4k tok/s — около **26 суток**; каждые
+500 шагов (~4.2 ч) сохраняется чекпоинт. Для текущей 64k-модели с PLE
+чекпоинт весит ~17 ГБ (`model.pt` + `engram.pt`), а `keep_last=5` — это
+~85 ГБ; следите за свободным местом на диске (новый чекпоинт пишется до
+удаления старых).
 
 ## Тесты
 
 ```bash
 .venv/bin/python tests/test_gated_delta.py    # чанковый delta == наивная рекурсия
+.venv/bin/python tests/test_attention_scale.py # attention_scaling — множитель к 1/sqrt(d)
+.venv/bin/python tests/test_document_mask.py  # изоляция документов через </s>
 .venv/bin/python tests/test_param_count.py    # формулы == реальные веса (meta)
 .venv/bin/python tests/test_model_forward.py  # fwd/bwd, сходимость int8 vs fp32
 .venv/bin/python tests/test_inference.py      # логиты, причинность, генерация, EMA
@@ -114,18 +126,19 @@ rm runs/papai0.2-moe-2b/STOP      # обязательно убрать пере
 ```bash
 # быстрые автопроверки: токенизатор, конечность логитов, причинность,
 # детерминизм greedy, скорость, загрузка EMA
-.venv/bin/python tools/infer_check.py --ckpt runs/papai0.2-moe-2b/step-4000
+.venv/bin/python tools/infer_check.py --ckpt runs/papai03-moe-2b/step-500
 .venv/bin/python tools/infer_check.py --random   # без чекпоинта, крошечная модель
 
-# генерация (по умолчанию — последний чекпоинт из runs/papai0.2-moe-2b)
-.venv/bin/python tools/generate.py --prompt "Москва — столица"
-.venv/bin/python tools/generate.py --ckpt runs/papai0.2-moe-2b/step-4000 \
+# генерация (укажите актуальный чекпоинт; дефолт в коде — runs/papai0.2-moe-2b)
+.venv/bin/python tools/generate.py --ckpt runs/papai03-moe-2b/step-500 \
+    --prompt "Москва — столица"
+.venv/bin/python tools/generate.py --ckpt runs/papai03-moe-2b/step-500 \
     --prompt "Нейросети — это" --temperature 0 --max-new-tokens 64
 
-# perplexity/loss на eval-корпусе или своём тексте
-.venv/bin/python tools/perplexity.py --eval-bin data/ru/train_eval.bin
+# perplexity/loss на held-out или своём тексте
+.venv/bin/python tools/perplexity.py --eval-bin data/ru/heldout_fw2-math.bin
 .venv/bin/python tools/perplexity.py --text-file README.md --limit-tokens 200000
-.venv/bin/python tools/perplexity.py --eval-bin data/ru/train_eval.bin --ema
+.venv/bin/python tools/perplexity.py --eval-bin data/ru/heldout_fw2-math.bin --ema
 ```
 
 `perplexity.py` считает чистый cross-entropy (без aux/MTP-лоссов), поэтому
@@ -137,24 +150,31 @@ rm runs/papai0.2-moe-2b/STOP      # обязательно убрать пере
 ```
 moe_llm/
   config.py    — ModelConfig/TrainConfig (размеры, гиперки)
-  model.py     — QwenMoE: GatedDeltaNet + GQA + MoE + MTP; estimate_counts()
+  model.py     — QwenMoE: GatedDeltaNet + GQA + MoE + PLE, опциональный MTP;
+                 маска документов и estimate_counts()
   gated_delta.py — чанковый Gated DeltaNet (WY-представление, log-stable)
   optimizer.py — Int8AdamW (m absmax, v в log-шкале), EMA на CPU
+  engram.py    — PLE-таблица n-грамм в RAM и её разреженный Adam
   data.py      —FineWeb2-HQ rus / Habr / ruWiki, интерливинг, BPE, mmap
   trainer.py   — цикл: bf16-автокаст, grad accum, cosine, балансировка MoE
   inference.py — загрузка чекпоинта, сэмплирование, генерация, perplexity
-tools/         — count_params.py (поиск конфигураций), build_tokenizer/corpus,
-                 smoke, generate, perplexity, infer_check
+tools/         — count_params.py (поиск конфигураций), build_tokenizer_math,
+                 build_mix/build_corpus, smoke, generate, perplexity, infer_check
 train.py       — точка входа
 ```
 
-## Память на 16 ГБ (фактический замер)
+## Память на 16 ГБ
 
-Важно: цифры 11.6 ГиБ ниже — для **smoke-модели** (`tools/smoke.py`,
-`vocab_size=8192`). Реальный словарь 65536 добавляет ~0.5 ГиБ
-весов/градиентов/int8-состояний и ~1.5–2 ГиБ на fp32-логиты и CE
-(главный + MTP head). Реальный прогон 64k по `nvidia-smi` занимает
-**~15.5 ГиБ, свободно ~0.5 ГиБ**.
+Текущая конфигурация: `seq_len=16384`, `accum=8`, PLE в RAM, offload активаций,
+`moe_expert_chunk=24`. По `nvidia-smi` реальный прогон занимает **~15.6 ГиБ из
+16 ГиБ**, свободного запаса почти нет; скорость — **~4.4–4.5k ток/с**. PLE-таблица
+(~1.61B параметров) живёт в CPU RAM: ~19.3 ГБ вместе с состояниями Adam и не
+входит в VRAM. В логе `mem 7.0/15.0G` — это `allocated/reserved` **после шага**
+(веса + оптимизатор); пик приходится на forward/backward, ориентируйтесь на
+`max_res` и `nvidia-smi`.
+
+Исторический замер **smoke-модели** (`tools/smoke.py`, `vocab_size=8192`, старый
+конфиг с MTP; после отключения MTP текущая smoke-модель ~1.76B):
 
 | Компонент | smoke 8k, ГиБ |
 |---|---|
@@ -166,14 +186,16 @@ train.py       — точка входа
 | **итого (замерено)** | **11.6 alloc / 11.7 reserved** |
 
 Замер при `seq 2048 × accum 8`, fla-ядро. Для smoke-модели был запас ~4 ГиБ
-и влезал `micro_batch_seqs=2`; у реальной 64k запаса почти нет, `mb=2` не
-влезает. EMA живёт в CPU RAM (~3.7 ГиБ). Чекпоинт ~11.5 ГиБ (веса +
-int8-оптимизатор + EMA), держим 3 последних.
+и влезал `micro_batch_seqs=2`; у реальной 64k с PLE запаса почти нет, `mb=2` не
+влезает. EMA живёт в CPU RAM (~3.7 ГиБ). Текущий чекпоинт с PLE — **~17 ГБ**
+(веса + int8-оптимизатор + EMA в `model.pt`, таблица + её int8-состояния в
+`engram.pt`), `keep_last=5` — это ~85 ГБ на диске.
 
 ## Замерено и оптимизировано
 
-Пропускная способность на RTX 4070 (16k токенов/шаг). Если не указано иное —
-**smoke-модель, vocab 8192**; это не те же цифры, что у реальной 64k-модели:
+Пропускная способность на RTX 4070 Ti SUPER. Если не указано иное —
+**smoke-модель, vocab 8192**; это не те же цифры, что у реальной 64k-модели.
+Часть замеров сделана до исправлений `attention_scaling` и маски документов:
 
 | Вариант | tok/s | VRAM peak (alloc/reserved) |
 |---|---|---|
@@ -181,17 +203,24 @@ int8-оптимизатор + EMA), держим 3 последних.
 | **fla, seq 2048 × accum 8, smoke 8k** | **6.0–6.3k** | **11.6 / 11.7 ГиБ** |
 | fla, seq 2048 × accum 4, mb=2, smoke 8k | 6.1–6.6k | 12.5 / 12.8 ГиБ |
 | fla, seq 1024 × accum 16, smoke 8k | 4.8–4.9k | 11.2 / 11.3 ГиБ |
-| **реальная 64k, fla, seq 2048 × accum 8** | **5.1–5.2k** | **~15.5 ГиБ (nvidia-smi)** |
+| реальная 64k, fla, seq 2048 × accum 8 (старый конфиг) | 5.1–5.2k | ~15.5 ГиБ (nvidia-smi) |
+| **реальная 64k + PLE, fla, seq 16384 × accum 8** | **4.4–4.5k** | **~15.6 ГиБ (nvidia-smi)** |
 
-При 5.2k tok/s 10B токенов ≈ **22 суток**. Разница с 6.3k — не CPU и не
-сборка корпуса: у реальной модели словарь 65536 вместо 8192, и output-head
-(главный + MTP) делает на ~17 TFLOP/шаг больше (~0.55 c/шаг при ~31
-TFLOP/s). GPU при этом занят на 95–98%, так что одно ядро CPU — не узкое
-место. Узкое место torch-пути — Python-цикл по чанкам в Gated DeltaNet
-(~3000 мелких последовательных ядер на фазу); Triton-ядро `fla`
-(`flash-linear-attention`) включается автоматически на CUDA, torch-путь
-остаётся эталоном для теста.
+При 4.4k tok/s 10B токенов ≈ **26 суток**. На текущем PLE-прогоне GPU занят
+на ~100%, так что одно ядро CPU — не узкое место. Узкое место torch-пути —
+Python-цикл по чанкам в Gated DeltaNet (~3000 мелких последовательных ядер на
+фазу); Triton-ядро `fla` (`flash-linear-attention`) включается автоматически на
+CUDA, torch-путь остаётся эталоном для теста.
 
+* **Attention и границы документов.** `attention_scaling` — множитель к
+  стандартному `1/sqrt(head_dim)`, а не замена scale SDPA (иначе логиты внимания
+  в `sqrt(head_dim)` раз больше). При `mask_documents=True` (по умолчанию)
+  полное внимание, Gated DeltaNet и свёртки PLE не смешивают токены из разных
+  документов через `</s>` (EOS=2); тесты — `test_attention_scale.py` и
+  `test_document_mask.py`.
+* **PLE-таблица.** 1.61B n-граммных эмбеддингов в CPU RAM; на GPU уходят только
+  выбранные строки, разреженный Adam обновляет лишь затронутые строки. В
+  `estimate_counts()` и `total/active` таблица не входит.
 * **Балансировка MoE.** Сделано: (1) loss-free bias-контроллер DeepSeek-V3
   каждый шаг, (2) top-k по логитам (`logits + bias`, а не `sigmoid(logits) +
   bias`: sigmoid насыщается при дрейфе уровня логитов, и тогда выбор

@@ -1,4 +1,4 @@
-# Зависимости moe-llm (проверено: Python 3.12, CUDA 12.8, RTX 4070 16 ГБ).
+# Зависимости moe-llm (проверено: Python 3.12, CUDA 12.8, RTX 4070 Ti SUPER 16 ГБ).
 #
 # Установка:
 #   python3 -m venv .venv

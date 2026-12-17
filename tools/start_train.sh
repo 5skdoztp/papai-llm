@@ -1,5 +1,5 @@
 #!/bin/bash
-# Перезапуск предобучения (seq 16384, accum 4, MTP off) в фоне.
+# Перезапуск предобучения (seq 16384, accum 8, MTP off) в фоне.
 #
 #   tools/start_train.sh                                   # продолжить с последнего
 #   tools/start_train.sh runs/papai03-moe-2b/step-73435-nomtp/model.pt

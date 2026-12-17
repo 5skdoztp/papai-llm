@@ -50,7 +50,9 @@ class ModelConfig:
     linear_layers_ratio: int = 4
 
     # -------- MoE --------
-    # 1.994B полных / 0.399B активных (sparse ratio 5.0x)
+    # При use_engram=True: 1.852B полных / 0.379B активных (sparse ratio ~4.9x);
+    # без PLE-проекций — 1.847B / 0.375B. PLE-таблица (~1.61B) в RAM в total/active
+    # не входит.
     num_experts: int = 112
     num_experts_per_tok: int = 8  # активных маршрутизируемых эксперта
     num_shared_experts: int = 1
@@ -76,7 +78,9 @@ class ModelConfig:
     moe_capacity_factor: float = 2.0
     # Эксперты считаем группами, чтобы пик (E, C, H) не съедал VRAM на длинном
     # seq. На seq 16384 группа 28 и 56 дают одинаковые ~7.0k tok/s (bmm уже
-    # насыщен), но 28 оставляет на ~0.13 ГиБ меньше пика. 0 — без чанкования.
+    # насыщен; замер до PLE), но 28 оставляет на ~0.13 ГиБ меньше пика.
+    # В PLE-прогоне start_train.sh переопределяет на 24 (--moe-expert-chunk 24),
+    # чтобы оставить запас под PLE. 0 — без чанкования.
     moe_expert_chunk: int = 28
     # down-проекция экспертов считается подгруппами уже выбранной группы:
     # (group*maxc, H) целиком при seq 16384 — ~0.4 ГиБ, плюс столько же на
@@ -227,12 +231,12 @@ class ModelConfig:
 @dataclass
 class TrainConfig:
     # данные
-    # данные: готовые uint16-бинарники из tools/build_corpus.py
+    # данные: готовые uint16-бинарники из tools/build_mix.py (или build_corpus.py)
     # (имя "manifest" историческое — это не JSON, а путь к .bin)
     # trainmix-math.bin — сбалансированный микс на ~11B токенов, перетокенизирован
     # bpe-64k-math.json (только одиночные цифры 0-9 + мат. символы):
     # FineWeb2-HQ (quality_score >= 0.5) 45.2%, Librusec 22.8%,
-    # Taiga (проза + новости) 15.8%, Wikipedia 11.7%, Habr 4.4%.
+    # Taiga (проза + новости) 15.8%, Wikipedia 11.7%, Habr 4.4% (+ math_synth).
     train_manifest: str = "data/ru/trainmix-math.bin"
     # train_eval.bin собран из того же начала потоков, что и train.bin,
     # поэтому он НЕ held-out. heldout_fw2-math.bin — файлы FineWeb2 после
@@ -240,7 +244,7 @@ class TrainConfig:
     eval_manifest: str = "data/ru/heldout_fw2-math.bin"
 
     # размеры батча (в токенах): seq_len * accum = токенов на шаг оптимизатора
-    # Держим 64k токенов/шаг: seq 16384 x accum 4 (было 8192 x 8).
+    # 131072 токена/шаг: seq 16384 x accum 8 (ранее 8192 x 8 = 64k).
     # MTP выключен (num_mtp_layers=0) — он освобождает ~0.8 ГиБ, которых
     # хватает на seq 16384, и ~25% compute на токен.
     seq_len: int = 16384
@@ -276,7 +280,7 @@ class TrainConfig:
     engram_lr: float = 5.0e-4
     engram_warmup_steps: int = 1000
     engram_eps: float = 1e-8
-    max_steps: int = 76_000
+    max_steps: int = 76_000    # 76000 × 131072 ≈ 9.96B токенов
     seed: int = 1234
 
     # смешанная точность / память
@@ -295,9 +299,9 @@ class TrainConfig:
     use_ema: bool = True
     # decay применяется на каждое обновление (раз в ema_update_every шагов),
     # поэтому горизонт в шагах ≈ ema_update_every / (1 - decay).
-    # 0.99 при обновлении раз в 20 шагов -> ~2000 шагов (~131M токенов):
-    # достаточно гладко, чтобы гасить осцилляцию raw-весов, и не тянет
-    # за собой случайную инициализацию.
+    # 0.99 при обновлении раз в 20 шагов -> ~2000 шагов (~262M токенов
+    # при 131072 токена/шаг): достаточно гладко, чтобы гасить осцилляцию
+    # raw-весов, и не тянет за собой случайную инициализацию.
     ema_decay: float = 0.99
     ema_offload: bool = True
     ema_update_every: int = 20  # перенос весов на CPU дорогой, каждый шаг не нужен
@@ -306,10 +310,12 @@ class TrainConfig:
     log_interval: int = 10
     eval_interval: int = 500
     # Eval намеренно считаем на 4096: те же окна, что и во всей истории
-    # (Random(42) + seq_len), поэтому цифры сравнимы, и вдвое меньше памяти.
+    # (Random(42) + seq_len), поэтому цифры сравнимы, и в 4 раза меньше
+    # памяти, чем при обучении на seq 16384.
     eval_seq_len: int = 4096
     eval_batches: int = 100
-    save_interval: int = 500     # ~3 ч при 64k/шаг и 6k tok/s
+    save_interval: int = 500     # ~4.2 ч при 131k токенов/шаг и ~4.4k tok/s
+    # С PLE один чекпоинт ~17 ГБ (model.pt + engram.pt): 5 последних ≈ 85 ГБ.
     keep_last: int = 5
     output_dir: str = "runs/papai03-moe-2b"
     block_size_cache_mb: int = 8192
