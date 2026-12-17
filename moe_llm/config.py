@@ -25,6 +25,11 @@ class ModelConfig:
     # Множитель к стандартному масштабу SDPA 1/sqrt(head_dim).
     # 1.0 — обычное внимание; значение не заменяет стандартный масштаб.
     attention_scaling: float = 1.0
+    # Границы документов в упакованных окнах корпуса: </s> в конце
+    # документа. При True полное внимание, Gated DeltaNet и свёртки PLE
+    # не смешивают токены из разных документов.
+    mask_documents: bool = True
+    eos_token_id: int = 2
 
     # -------- полносвязное внимание (GQA + гейт выхода) --------
     num_attention_heads: int = 12
@@ -185,6 +190,8 @@ class ModelConfig:
             )
         if self.num_experts_per_tok > self.num_experts:
             raise ValueError("num_experts_per_tok > num_experts")
+        if not 0 <= self.eos_token_id < self.vocab_size:
+            raise ValueError("eos_token_id вне словаря")
         if self.use_engram:
             if not self.engram_orders or min(self.engram_orders) < 2:
                 raise ValueError("engram_orders должны быть >= 2")

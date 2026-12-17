@@ -93,6 +93,73 @@ def apply_rope(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
     return x * cos + rotate_half(x) * sin
 
 
+def doc_segments_from_ids(doc_ids: Tensor) -> list[list[tuple[int, int]]]:
+    """Непрерывные отрезки [start, end) одного документа для каждой строки.
+
+    ``doc_ids[b, t]`` — номер документа токена t (не убывает). </s> относится
+    к заканчивающемуся документу, следующий за ним токен открывает новый.
+    """
+    B, T = doc_ids.shape
+    changes = doc_ids[:, 1:] != doc_ids[:, :-1]
+    out: list[list[tuple[int, int]]] = []
+    for b in range(B):
+        starts = [0] + (changes[b].nonzero(as_tuple=False).flatten() + 1).tolist()
+        ends = starts[1:] + [T]
+        out.append(list(zip(starts, ends)))
+    return out
+
+
+def doc_conv1d(x: Tensor, weight: Tensor, doc_ids: Tensor,
+               dilation: int = 1, segments=None) -> Tensor:
+    """Causal depthwise conv1d без смешивания документов.
+
+    x: (B, C, T), weight: (C, 1, K) (как nn.Conv1d с groups=C, без bias),
+    doc_ids: (B, T). Эквивалентно обычной causal-свёртке, но на границе
+    документа «прошлое» обнуляется вместо чтения предыдущего документа.
+
+    Быстрый путь: полная свёртка одним вызовом F.conv1d, затем пересчёт
+    только первых (K-1)*dilation позиций каждого документа, кроме первого
+    в строке (там нулевой pad уже корректен). Таких позиций мало
+    (~pad на документ), поэтому коррекция почти бесплатна.
+    """
+    B, C, T = x.shape
+    K = weight.shape[-1]
+    pad = (K - 1) * dilation
+    out = F.conv1d(F.pad(x, (pad, 0)), weight, None,
+                   dilation=dilation, groups=C)
+    if pad == 0 or T == 0:
+        return out
+    if segments is None:
+        segments = doc_segments_from_ids(doc_ids)
+    w = weight[:, 0, :].to(x.dtype)  # (C, K)
+    for b, segs in enumerate(segments):
+        idx_list: list[int] = []
+        starts_list: list[int] = []
+        for s, e in segs:
+            if s == 0:
+                continue
+            end = min(s + pad, e)
+            if end > s:
+                idx_list.extend(range(s, end))
+                starts_list.extend([s] * (end - s))
+        if not idx_list:
+            continue
+        idx = torch.tensor(idx_list, device=x.device)
+        doc_start = torch.tensor(starts_list, device=x.device)
+        corr = None
+        for k in range(K):
+            # лаг (K-1-k)*dilation назад, как в F.conv1d с left-pad
+            d = (K - 1 - k) * dilation
+            src = idx - d
+            ok = src >= doc_start
+            src = src.clamp_min(0)
+            term = x[b, :, src] * ok.to(x.dtype)[None, :]
+            contrib = w[:, k][:, None] * term
+            corr = contrib if corr is None else corr + contrib
+        out[b, :, idx] = corr
+    return out
+
+
 class GatedAttention(nn.Module):
     """GQA с QK-нормированием и гейтом выхода (как в Qwen3-Next)."""
 
@@ -118,7 +185,7 @@ class GatedAttention(nn.Module):
         # нормировку и делает логиты внимания в sqrt(head_dim) раз больше.
         self.attn_scale = cfg.attention_scaling * self.hd ** -0.5
 
-    def forward(self, x: Tensor, positions: Tensor, mask: Tensor | None = None) -> Tensor:
+    def forward(self, x: Tensor, positions: Tensor, doc_ctx=None) -> Tensor:
         B, T, _ = x.shape
         gate = 2 if self.cfg.use_attention_output_gate else 1
         qkv = self.q_proj(x)
@@ -139,9 +206,27 @@ class GatedAttention(nn.Module):
             k = k.repeat_interleave(self.repeats, dim=1)
             v = v.repeat_interleave(self.repeats, dim=1)
 
-        o = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=mask, is_causal=mask is None, scale=self.attn_scale
-        )
+        if doc_ctx is None:
+            o = F.scaled_dot_product_attention(
+                q, k, v, is_causal=True, scale=self.attn_scale)
+        else:
+            # Внимание по каждому документу отдельно: упакованное окно
+            # содержит несколько документов через </s>, и без границ
+            # softmax размазывался бы на чужие документы (а при коротких
+            # документах — большей частью на них). Нарезка на отрезки
+            # документов также убирает лишние вычисления по квадрату окна.
+            segments = doc_ctx[1]
+            rows = []
+            for b, segs in enumerate(segments):
+                rows.append(torch.cat([
+                    F.scaled_dot_product_attention(
+                        q[b:b + 1, :, s:e], k[b:b + 1, :, s:e],
+                        v[b:b + 1, :, s:e],
+                        is_causal=True, scale=self.attn_scale,
+                    )
+                    for (s, e) in segs
+                ], dim=2))
+            o = rows[0] if B == 1 else torch.cat(rows, dim=0)
         o = o.transpose(1, 2).reshape(B, T, self.q_dim)
         if gate_g is not None:
             o = o * torch.sigmoid(gate_g.transpose(1, 2).reshape(B, T, self.q_dim))
@@ -172,7 +257,7 @@ class GatedDeltaNet(nn.Module):
         self.g_norm = RMSNorm(self.vd, cfg.rms_norm_eps)  # общая норма по v-головам
         self.o_proj = nn.Linear(v, cfg.hidden_size, bias=False)
 
-    def forward(self, x: Tensor, mask: Tensor | None = None) -> Tensor:
+    def forward(self, x: Tensor, doc_ctx=None) -> Tensor:
         B, T, _ = x.shape
         proj = self.in_proj(x)
         q, k, v, z = (
@@ -181,10 +266,15 @@ class GatedDeltaNet(nn.Module):
             proj[..., 2 * self.q_dim : 2 * self.q_dim + self.v_dim],
             proj[..., 2 * self.q_dim + self.v_dim :],
         )
-        # depthwise causal conv1d по q,k,v
+        # depthwise causal conv1d по q,k,v (без смешивания документов)
         seq = torch.cat((q, k, v), dim=-1).transpose(1, 2)  # (B, C, T)
-        seq = F.pad(seq, (self.cfg.linear_conv_kernel - 1, 0))
-        seq = F.silu(self.conv(seq)).transpose(1, 2)
+        if doc_ctx is None:
+            seq = F.pad(seq, (self.cfg.linear_conv_kernel - 1, 0))
+            seq = F.silu(self.conv(seq))
+        else:
+            seq = F.silu(doc_conv1d(seq, self.conv.weight, doc_ctx[0],
+                                    dilation=1, segments=doc_ctx[1]))
+        seq = seq.transpose(1, 2)
         q, k, v = seq.split((self.q_dim, self.q_dim, self.v_dim), dim=-1)
 
         q = q.view(B, T, self.nh, self.hd).transpose(1, 2)
@@ -201,6 +291,19 @@ class GatedDeltaNet(nn.Module):
         alpha_log = (dt.float() * a[None, None]).transpose(1, 2)  # (B,nv,T)
         beta = torch.sigmoid(self.b_proj(x).float()).transpose(1, 2)  # (B,nv,T)
 
+        if doc_ctx is not None:
+            # Сброс рекуррентного состояния на границе документа: на первом
+            # токене нового документа alpha = exp(-60) ~ 1e-26 (в fp32 это
+            # ноль), состояние предыдущего документа не переносится. Именно
+            # конечное большое отрицательное значение, а не -inf: cumsum в
+            # log-пространстве ядра с -inf дал бы NaN в градиентах.
+            doc_ids = doc_ctx[0]
+            starts = torch.ones_like(doc_ids, dtype=torch.bool)
+            starts[:, 1:] = doc_ids[:, 1:] != doc_ids[:, :-1]
+            alpha_log = torch.where(
+                starts.unsqueeze(1), torch.full_like(alpha_log, -60.0),
+                alpha_log,
+            )
         o = chunk_gated_delta(q, k, v, alpha_log, beta,
                               chunk=self.cfg.linear_chunk_size)
         o = o.transpose(1, 2).reshape(B, T, self.nv, self.vd)
@@ -448,7 +551,7 @@ class PLELayer(nn.Module):
         self._contrib_in: Tensor | None = None
         self._contrib_n = 0
 
-    def forward(self, x: Tensor, emb: Tensor) -> Tensor:
+    def forward(self, x: Tensor, emb: Tensor, doc_ctx=None) -> Tensor:
         emb = emb.to(x.dtype)
         key = self.norm_key(self.key_proj(emb))
         query = self.norm_query(x)
@@ -460,14 +563,20 @@ class PLELayer(nn.Module):
         value = self.value_proj(emb)
         gated = (torch.sigmoid(gate) * value).to(x.dtype)
 
-        # causal depthwise conv (dilation = размер n-граммы) с silu
+        # causal depthwise conv (dilation = размер n-граммы) с silu;
+        # на границах документов "прошлое" обнуляется
         conv_in = self.norm_conv(gated).transpose(1, 2)
-        pad = (self.conv_kernel - 1) * self.conv_dilation
-        conv_in = F.pad(conv_in, (pad, 0))
-        conv_out = F.conv1d(
-            conv_in, self.conv1d.weight, None,
-            dilation=self.conv_dilation, groups=self.hidden_size,
-        )
+        if doc_ctx is None:
+            pad = (self.conv_kernel - 1) * self.conv_dilation
+            conv_in = F.pad(conv_in, (pad, 0))
+            conv_out = F.conv1d(
+                conv_in, self.conv1d.weight, None,
+                dilation=self.conv_dilation, groups=self.hidden_size,
+            )
+        else:
+            conv_out = doc_conv1d(conv_in, self.conv1d.weight, doc_ctx[0],
+                                  dilation=self.conv_dilation,
+                                  segments=doc_ctx[1])
         conv_out = F.silu(conv_out[:, :, :x.shape[1]]).transpose(1, 2)
         out = gated + conv_out
         self._record_contribution(x, out)
@@ -542,11 +651,12 @@ class DecoderLayer(nn.Module):
             if cfg.use_engram and layer_id == cfg.engram_ple_layer else None
         )
 
-    def forward(self, x, positions, mask=None):
+    def forward(self, x, positions, doc_ctx=None):
         # PLE добавляет QwenMoE.forward до вызова блока (у него свой вход —
         # n-граммная таблица), сам блок — обычные attention + MoE.
         h = self.input_norm(x)
-        h = self.attn(h, positions, mask) if not self.is_linear else self.attn(h, mask)
+        h = (self.attn(h, positions, doc_ctx) if not self.is_linear
+             else self.attn(h, doc_ctx))
         x = x + h
         h, aux = self.moe(self.post_attn_norm(x))
         return x + h, aux
@@ -565,11 +675,11 @@ class MTPHead(nn.Module):
         self.layer = DecoderLayer(cfg, cfg.num_hidden_layers)
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
 
-    def forward(self, x, shifted_emb, positions, mask=None):
+    def forward(self, x, shifted_emb, positions, doc_ctx=None):
         fused = self.fuse(
             torch.cat((self.h_norm(x), self.e_norm(shifted_emb)), dim=-1)
         )
-        out, aux = self.layer(fused, positions, mask)
+        out, aux = self.layer(fused, positions, doc_ctx)
         return self.norm(out), aux
 
 
@@ -671,8 +781,16 @@ class QwenMoE(nn.Module):
         B, T = input_ids.shape
         if positions is None:
             positions = torch.arange(T, device=input_ids.device).expand(B, -1)
-        # блоков с padding не бывает (окна из сплошного корпуса) — маска не нужна
-        mask = None
+        # Границы документов внутри упакованного окна: </s> завершает
+        # документ, следующий токен открывает новый. doc_ctx — общий для всех
+        # слоёв (внимание/DeltaNet/свёртки PLE не смешивают документы).
+        doc_ctx = None
+        if cfg.mask_documents:
+            is_eos = input_ids == cfg.eos_token_id
+            is_eos_l = is_eos.to(torch.long)
+            doc_ids = torch.cumsum(is_eos_l, dim=1) - is_eos_l
+            segments = doc_segments_from_ids(doc_ids)
+            doc_ctx = (doc_ids, segments)
         x = self.embed_tokens(input_ids)
         # выход PLE-таблицы: (B, T, hidden), уже на устройстве входа
         ple_emb = self.engram(input_ids) if self.engram is not None else None
@@ -686,12 +804,12 @@ class QwenMoE(nn.Module):
             # пику MoE (на seq 16384 это ~0.3 ГиБ и OOM на 16 ГиБ).
             if layer.ple is not None and ple_emb is not None:
                 if self.training and torch.is_grad_enabled():
-                    ple_delta = checkpoint(layer.ple, x, ple_emb,
+                    ple_delta = checkpoint(layer.ple, x, ple_emb, doc_ctx,
                                            use_reentrant=False)
                 else:
-                    ple_delta = layer.ple(x, ple_emb)
+                    ple_delta = layer.ple(x, ple_emb, doc_ctx)
                 x = x + ple_delta
-            x, aux = layer(x, positions, mask)
+            x, aux = layer(x, positions, doc_ctx)
             loads.append(aux["load"])
             drops.append(aux["dropped"])
             aux_losses.append(aux["aux_loss"])
@@ -725,7 +843,7 @@ class QwenMoE(nn.Module):
             # MTP-слой i: вход [h_t ; emb(x_{t+1})], цель — x_{t+2+i}
             shifted = torch.roll(input_ids, shifts=-1, dims=1)
             for i, mtp in enumerate(self.mtp):
-                h, m_aux = mtp(x, self.embed_tokens(shifted), positions, mask)
+                h, m_aux = mtp(x, self.embed_tokens(shifted), positions, doc_ctx)
                 loads.append(m_aux["load"])
                 drops.append(m_aux["dropped"])
                 aux_losses.append(m_aux["aux_loss"])
