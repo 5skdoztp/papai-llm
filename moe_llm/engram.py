@@ -33,6 +33,12 @@ from torch import Tensor
 
 from .optimizer import QMAX, V_TINY, _quantize_absmax
 
+# ~1M элементов на чанк шага (~2–6 МиБ временных fp32-буферов). Строки
+# случайны в многогигабайтной таблице, поэтому чанк больше L3 только гоняет
+# кэш: замер на живой форме (1.5M строк, width 96) дал 0.78с при старых 16M
+# элементов против 0.19с при 1M.
+_STEP_CHUNK_ELEMS = 1 << 20
+
 # ---- Qwen4 PLE: splitmix64-хэш с простыми модулями ----
 _MASK64 = (1 << 64) - 1
 _SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
@@ -308,35 +314,41 @@ class EngramTable:
 
         self.opt_steps += 1
         b1, b2 = 0.9, 0.95
-        # чанк по строкам: ~16M элементов fp32 временных буферов (~64 МиБ)
-        chunk = max(1, (16 << 20) // self.width)
+        chunk = max(1, _STEP_CHUNK_ELEMS // self.width)
         for s in range(0, idx.numel(), chunk):
             r = idx[s:s + chunk]
-            t = (self._row_step.index_select(0, r) + 1).float()
+            t_int = self._row_step.index_select(0, r) + 1
+            t = t_int.float()
             bc1 = (1 - b1 ** t).unsqueeze(1)
             bc2 = (1 - b2 ** t).unsqueeze(1)
+            # bias-коррекцию сворачиваем в скаляры на строку:
+            # lr * (m/bc1) / (sqrt(v/bc2)+eps)
+            #   = (lr*sqrt(bc2)/bc1) * m / (sqrt(v)+eps*sqrt(bc2)).
+            # Это убирает два поэлементных деления по всему (rows, width).
+            sqrt_bc2 = bc2.sqrt()
+            step_scale = sqrt_bc2 * (lr / bc1)
+            denom_add = sqrt_bc2 * eps
 
-            g = self._grad.index_select(0, r)
+            g = self._grad.index_select(0, r).float()
             m = self._m.index_select(0, r).float()
             v = self._v.index_select(0, r).float()
 
             # сырые моменты сначала пишем в таблицу состояний (bf16),
-            # а дальше портим их bias-коррекцией уже in-place.
-            # v стартует с нуля, поэтому первый шаг сам даёт (1-b2)g^2/bc2 = g^2.
-            m.mul_(b1).add_(g, alpha=1 - b1)
+            # а дальше портим их шагом уже in-place.
+            # v стартует с нуля, поэтому первый шаг сам даёт v_hat = g^2.
+            m.lerp_(g, 1 - b1)
             self._m.index_copy_(0, r, m.to(torch.bfloat16))
             v.mul_(b2).addcmul_(g, g, value=1 - b2)
             self._v.index_copy_(0, r, v.to(torch.bfloat16))
 
-            # шаг Adam: m_hat / (sqrt(v_hat) + eps)
-            m.div_(bc1)
-            v.div_(bc2).sqrt_().add_(eps)
-            m.div_(v).mul_(lr)
+            m.mul_(step_scale)
+            v.sqrt_().add_(denom_add)
+            m.div_(v)
 
             p = self._p32.index_select(0, r).sub_(m)
             self._p32.index_copy_(0, r, p)
             self.table.index_copy_(0, r, p.to(torch.bfloat16))
-            self._row_step.index_copy_(0, r, t.to(torch.int32))
+            self._row_step.index_copy_(0, r, t_int)
             self._grad.index_fill_(0, r, 0.0)
         return int(idx.numel())
 

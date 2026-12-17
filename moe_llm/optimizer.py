@@ -16,12 +16,17 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 from torch import Tensor
 from torch.optim.optimizer import Optimizer
 
 BLOCK = 2048          # размер блока квантования (как в bitsandbytes)
-CHUNK = 1 << 22       # элементов во временном fp32-буфере за проход (~16 MiB)
+# 16M элементов (~64 МиБ на fp32-буфер): меньше 219 чанков на 1.85B параметров
+# вместо 546 при 4M. Градиент тоже читается/кастится чанками, без полной
+# fp32-копии (для embedding это была лишняя ~400 МиБ на шаг).
+CHUNK = 1 << 24
 QMAX = 127.0
 V_TINY = 1e-30        # пол v перед log()
 
@@ -150,47 +155,59 @@ class Int8AdamW(Optimizer):
     @staticmethod
     def _adam_int8(p, st, b1, b2, lr, eps, wd, bc1, bc2, t) -> None:
         n, nb = st["numel"], st["n_blocks"]
-        grad = p.grad.detach().reshape(-1).float()
-        # выравниваем число строк под BLOCK
-        pad = nb * BLOCK - n
-        if pad:
-            grad = torch.cat((grad, grad.new_zeros(pad)))
-        grad = grad.view(nb, BLOCK)
-
         p_flat = p.detach().reshape(-1)
+        g_flat = p.grad.detach().reshape(-1)
         decay = 1 - lr * wd if wd else 1.0
         m_q, m_s, l_q, l_s = st["m_q"], st["m_s"], st["l_q"], st["l_s"]
+        # bias-коррекция: lr * (m/bc1) / (sqrt(v/bc2)+eps)
+        #               = (lr*sqrt(bc2)/bc1) * m / (sqrt(v)+eps*sqrt(bc2))
+        sqrt_bc2 = math.sqrt(bc2)
+        step_scale = lr * sqrt_bc2 / bc1
+        denom_add = eps * sqrt_bc2
         rows = max(1, CHUNK // BLOCK)
         for s0 in range(0, nb, rows):
             s, e = s0, min(s0 + rows, nb)
             sl = slice(s * BLOCK, e * BLOCK)
-            g = grad[s:e]
+            lo = s * BLOCK
+            hi = min(e * BLOCK, n)
+            cnt = hi - lo
+            pad = (e - s) * BLOCK - cnt
 
-            m = m_q[sl].float().view(e - s, BLOCK) * (m_s[s:e, None] / QMAX)
+            # fp32-градиент только на текущий чанк; последний добиваем нулями
+            # до целых BLOCK-строк, как раньше делали для всего тензора
+            g = g_flat[lo:hi].float()
+            if pad:
+                g = torch.cat((g, g.new_zeros(pad)))
+            g = g.view(e - s, BLOCK)
+
+            m = m_q[sl].float().view(e - s, BLOCK)
+            m.mul_(m_s[s:e, None] / QMAX)
             m.mul_(b1).add_(g, alpha=1 - b1)
             if t == 1:
                 # v начинается с 0; лог-кодирование не хранит нули,
                 # поэтому первый шаг инициализируем v прямо из градиента
-                v = (1 - b2) * g * g
+                v = g.square()
+                v.mul_(1 - b2)
             else:
-                l = l_q[sl].float().view(e - s, BLOCK) * (l_s[s:e, None] / QMAX)
-                v = torch.exp(l.clamp_min(-60.0))
+                v = l_q[sl].float().view(e - s, BLOCK)
+                v.mul_(l_s[s:e, None] / QMAX).clamp_min_(-60.0).exp_()
                 v.mul_(b2).addcmul_(g, g, value=1 - b2)
 
-            m_hat = m / bc1
-            v_hat = v / bc2
-            step = lr * m_hat / (v_hat.sqrt() + eps)
-
-            # обновляем параметр сразу по чанку: без fp32-копии всего
-            # тензора (для embedding это была лишняя ~1 ГБ на шаг)
-            lo = s * BLOCK
-            hi = min(e * BLOCK, n)
-            chunk = p_flat[lo:hi].float().mul_(decay).sub_(step.reshape(-1)[: hi - lo])
-            p_flat[lo:hi] = chunk.to(p.dtype)
-
+            # состояния квантуем из сырых m/v до того, как испортим их шагом
             mq_new, ms_new = _quantize_absmax(m)
             l_new = v.clamp_min(V_TINY).log()
             lq_new, ls_new = _quantize_absmax(l_new)
+
+            m.mul_(step_scale)
+            v.sqrt_().add_(denom_add)
+            m.div_(v)
+
+            # обновляем параметр сразу по чанку: без fp32-копии всего тензора
+            chunk = p_flat[lo:hi].float().mul_(decay).sub_(
+                m.reshape(-1)[:cnt]
+            )
+            p_flat[lo:hi] = chunk.to(p.dtype)
+
             m_q[sl] = mq_new.reshape(-1)
             m_s[s:e] = ms_new
             l_q[sl] = lq_new.reshape(-1)

@@ -68,11 +68,17 @@ class Rotary(nn.Module):
         # запоминаем фактический размер: конфиг может отставать от seq_len
         self.max_pos = n
 
-    def forward(self, positions: Tensor) -> tuple[Tensor, Tensor]:
+    def forward(self, positions: Tensor,
+                position_limit: int | None = None) -> tuple[Tensor, Tensor]:
         # Кэш растёт по требованию: если позиции вышли за max_pos (например,
         # seq_len подняли выше max_position_embeddings), достраиваем его,
         # иначе cos[positions] даёт out-of-bounds и CUDA device-side assert.
-        need = int(positions.max()) + 1 if positions.numel() else 1
+        # Если вызывающий знает верхнюю границу (позиции 0..T-1), передаёт
+        # position_limit=T и мы не делаем синхронизирующий positions.max().
+        if position_limit is not None:
+            need = max(1, int(position_limit))
+        else:
+            need = int(positions.max()) + 1 if positions.numel() else 1
         if (
             self._cache is None
             or self._cache[0].device != positions.device
@@ -189,7 +195,8 @@ class GatedAttention(nn.Module):
         # нормировку и делает логиты внимания в sqrt(head_dim) раз больше.
         self.attn_scale = cfg.attention_scaling * self.hd ** -0.5
 
-    def forward(self, x: Tensor, positions: Tensor, doc_ctx=None) -> Tensor:
+    def forward(self, x: Tensor, positions: Tensor, doc_ctx=None,
+                position_limit: int | None = None) -> Tensor:
         B, T, _ = x.shape
         gate = 2 if self.cfg.use_attention_output_gate else 1
         qkv = self.q_proj(x)
@@ -202,7 +209,7 @@ class GatedAttention(nn.Module):
 
         q = self.q_norm(q)
         k = self.k_norm(k)
-        cos, sin = self.rope(positions)
+        cos, sin = self.rope(positions, position_limit)
         q = apply_rope(q, cos, sin)
         k = apply_rope(k, cos, sin)
 
@@ -699,12 +706,12 @@ class DecoderLayer(nn.Module):
             if cfg.use_engram and layer_id == cfg.engram_ple_layer else None
         )
 
-    def forward(self, x, positions, doc_ctx=None):
+    def forward(self, x, positions, doc_ctx=None, position_limit=None):
         # PLE добавляет QwenMoE.forward до вызова блока (у него свой вход —
         # n-граммная таблица), сам блок — обычные attention + MoE.
         h = self.input_norm(x)
-        h = (self.attn(h, positions, doc_ctx) if not self.is_linear
-             else self.attn(h, doc_ctx))
+        h = (self.attn(h, positions, doc_ctx, position_limit)
+             if not self.is_linear else self.attn(h, doc_ctx))
         x = x + h
         h, aux = self.moe(self.post_attn_norm(x))
         return x + h, aux
@@ -723,11 +730,12 @@ class MTPHead(nn.Module):
         self.layer = DecoderLayer(cfg, cfg.num_hidden_layers)
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
 
-    def forward(self, x, shifted_emb, positions, doc_ctx=None):
+    def forward(self, x, shifted_emb, positions, doc_ctx=None,
+                position_limit=None):
         fused = self.fuse(
             torch.cat((self.h_norm(x), self.e_norm(shifted_emb)), dim=-1)
         )
-        out, aux = self.layer(fused, positions, doc_ctx)
+        out, aux = self.layer(fused, positions, doc_ctx, position_limit)
         return self.norm(out), aux
 
 
@@ -828,6 +836,9 @@ class QwenMoE(nn.Module):
                 last_logits_only=False):
         cfg = self.cfg
         B, T = input_ids.shape
+        # Позиции по умолчанию — 0..T-1: верхняя граница известна без
+        # синхронизирующего positions.max() в каждом полном attention-слое.
+        position_limit = None if positions is not None else T
         if positions is None:
             positions = torch.arange(T, device=input_ids.device).expand(B, -1)
         # Границы документов внутри упакованного окна: </s> завершает
@@ -858,7 +869,7 @@ class QwenMoE(nn.Module):
                 else:
                     ple_delta = layer.ple(x, ple_emb, doc_ctx)
                 x = x + ple_delta
-            x, aux = layer(x, positions, doc_ctx)
+            x, aux = layer(x, positions, doc_ctx, position_limit)
             loads.append(aux["load"])
             drops.append(aux["dropped"])
             aux_losses.append(aux["aux_loss"])
@@ -892,7 +903,8 @@ class QwenMoE(nn.Module):
             # MTP-слой i: вход [h_t ; emb(x_{t+1})], цель — x_{t+2+i}
             shifted = torch.roll(input_ids, shifts=-1, dims=1)
             for i, mtp in enumerate(self.mtp):
-                h, m_aux = mtp(x, self.embed_tokens(shifted), positions, doc_ctx)
+                h, m_aux = mtp(x, self.embed_tokens(shifted), positions,
+                               doc_ctx, position_limit)
                 loads.append(m_aux["load"])
                 drops.append(m_aux["dropped"])
                 aux_losses.append(m_aux["aux_loss"])

@@ -38,10 +38,28 @@ def test_short_after_long_keeps_cache():
     assert rope._cache[0].shape == (8192, 32)
 
 
+def test_position_limit_matches_max():
+    pos = torch.arange(128)
+    a = Rotary(head_dim=32, theta=1_000_000.0, max_pos=4096)
+    b = Rotary(head_dim=32, theta=1_000_000.0, max_pos=4096)
+    cos_a, sin_a = a(pos)
+    cos_b, sin_b = b(pos, position_limit=128)
+    assert torch.equal(cos_a, cos_b) and torch.equal(sin_a, sin_b)
+    # предел больше max_pos достраивает кэш без max() по позициям
+    c = Rotary(head_dim=32, theta=1_000_000.0, max_pos=64)
+    c(pos, position_limit=8192)
+    assert c.max_pos == 8192
+    # короткий вызов с пределом не уменьшает уже построенный кэш
+    ptr = b._cache[0].data_ptr()
+    b(pos, position_limit=64)
+    assert b._cache[0].data_ptr() == ptr
+
+
 def main():
     test_extends_beyond_max_pos()
     test_does_not_rebuild_when_cache_is_big_enough()
     test_short_after_long_keeps_cache()
+    test_position_limit_matches_max()
     print("OK: RoPE cache tests passed")
 
 

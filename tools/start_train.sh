@@ -35,7 +35,7 @@ EXTRA+=(--engram)
 # 13.2/13.9 ГиБ, поэтому offload активаций и padded-чанки не нужны
 # (offload стоил ~2.5 с/шаг, ~13% скорости).
 # Лог только дописываем: история прогонов должна сохраняться.
-echo "# restart: MoE grouped_mm (без padding) + CE 1024 + меньше sync; PLE (1.6B lookup в RAM; 16 голов x 2^20 x 96, conv k4/d3), с ближайшего чекпоинта; seq 8192, accum 16, MTP off, agc_backstop 3.0" \
+echo "# restart: MoE grouped_mm (без padding) + CE 1024 + меньше sync; CPU: PLE step чанк 1M, AGC один проход + аналитическая post-норма, Int8AdamW чанк 16M без полной fp32-копии градиента, RoPE без max(); PLE (1.6B lookup в RAM; 16 голов x 2^20 x 96, conv k4/d3), с ближайшего чекпоинта; seq 8192, accum 16, MTP off, agc_backstop 3.0" \
   >> "$OUT/train.log"
 
 env -u PYTORCH_ALLOC_CONF PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \

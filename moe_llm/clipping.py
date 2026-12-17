@@ -24,13 +24,22 @@ _NORM_CHUNK = 1 << 22   # 4M элементов на fp32-чанк (~16 МиБ)
 _EXPERT_CHUNK = 8       # экспертов за раз (~12 МиБ fp32 на чанк)
 
 
+def _fp32_work(x: Tensor) -> Tensor:
+    """Новый fp32-буфер под in-place арифметику (не алиасит fp32-вход)."""
+    chunk = x.float()
+    # Для fp32-входа .float() возвращает view: без clone square_() испортил
+    # бы сам градиент/вес.
+    return chunk.clone() if chunk.dtype == x.dtype else chunk
+
+
 def _sum_sq(x: Tensor) -> Tensor:
-    """Сумма квадратов в fp32 чанками."""
+    """Сумма квадратов в fp32 чанками (без лишнего fp32-буфера под pow)."""
     v = x.detach().reshape(-1)
     acc = torch.zeros((), device=v.device, dtype=torch.float32)
     n = v.numel()
     for i in range(0, n, _NORM_CHUNK):
-        acc = acc + v[i:i + _NORM_CHUNK].float().pow(2).sum()
+        chunk = _fp32_work(v[i:i + _NORM_CHUNK])
+        acc = acc + chunk.square_().sum()
     return acc
 
 
@@ -39,9 +48,8 @@ def _sum_sq_rows(x: Tensor, rows: int) -> Tensor:
     v = x.detach().reshape(rows, -1)
     out = torch.empty(rows, device=v.device, dtype=torch.float32)
     for i in range(0, rows, _EXPERT_CHUNK):
-        out[i:i + _EXPERT_CHUNK] = (
-            v[i:i + _EXPERT_CHUNK].float().pow(2).sum(dim=1)
-        )
+        chunk = _fp32_work(v[i:i + _EXPERT_CHUNK])
+        out[i:i + _EXPERT_CHUNK] = chunk.square_().sum(dim=1)
     return out
 
 
@@ -66,9 +74,9 @@ def adaptive_clip_grad_(named_parameters, clip_factor: float = 0.01,
         что-то зажато), ``clipped`` (сколько тензоров/экспертов зажато),
         ``total``, ``max_ratio``, ``max_name``, ``top`` и ``backstop``.
     """
-    # materialize: по генератору нельзя пройти дважды (клип + backstop + норма)
     params = list(named_parameters)
     total_sq: Tensor | None = None
+    post_sq: Tensor | None = None
     clipped_t: Tensor | None = None
     total = 0
     # name, max ratio, grad_norm при max ratio, индекс эксперта (None для 2D)
@@ -79,11 +87,12 @@ def adaptive_clip_grad_(named_parameters, clip_factor: float = 0.01,
         if g is None:
             continue
         total += 1
-        gsq = _sum_sq(g)
-        total_sq = gsq if total_sq is None else total_sq + gsq
 
         # AGC не применяем к 1D (bias/norm/A_log): ||p|| там не показательна.
         if p.dim() < 2:
+            gsq = _sum_sq(g)
+            total_sq = gsq if total_sq is None else total_sq + gsq
+            post_sq = gsq if post_sq is None else post_sq + gsq
             continue
 
         is_expert = (
@@ -94,29 +103,51 @@ def adaptive_clip_grad_(named_parameters, clip_factor: float = 0.01,
         if is_expert:
             n_exp = g.shape[0]
             pn = _sum_sq_rows(p, n_exp).sqrt()
-            gn = _sum_sq_rows(g, n_exp).sqrt()
+            # один проход по градиенту: те же суммы по экспертам дают и
+            # глобальную норму (раньше эксперты читались дважды)
+            gn_sq = _sum_sq_rows(g, n_exp)
+            gn = gn_sq.sqrt()
+            gsq = gn_sq.sum()
             ratio = gn / (pn + eps)
             scale = (clip_factor * pn / (gn + eps)).clamp(max=1.0)
             g.mul_(scale.reshape(n_exp, *([1] * (g.dim() - 1))))
             c = (scale < 1).sum()
+            # Норма после AGC аналитически: каждый эксперт умножен на свой
+            # скаляр, поэтому повторный проход по всем градиентам не нужен.
+            post_gsq = (gn * scale).square().sum()
             # Без .item() на каждом эксперте: индексы/максимумы остаются на
             # GPU, а на CPU переносим один раз в конце шага.
             r_max, idx_t = ratio.max(dim=0)
             g_max = gn.gather(0, idx_t.unsqueeze(0)).squeeze(0)
             entries.append((name, r_max, g_max, idx_t))
         else:
+            gsq = _sum_sq(g)
             pn = _sum_sq(p).sqrt()
             gn = gsq.sqrt()
             ratio = gn / (pn + eps)
             scale = (clip_factor * pn / (gn + eps)).clamp(max=1.0)
             g.mul_(scale)
             c = (scale < 1).to(torch.int64)
+            post_gsq = gsq * scale * scale
             entries.append((name, ratio, gn, None))
 
+        total_sq = gsq if total_sq is None else total_sq + gsq
+        post_sq = post_gsq if post_sq is None else post_sq + post_gsq
         clipped_t = c if clipped_t is None else clipped_t + c
 
-    gnorm = float(total_sq.sqrt().item()) if total_sq is not None else 0.0
-    clipped = int(clipped_t.item()) if clipped_t is not None else 0
+    # Один D2H на все скаляры шага (gnorm, clipped, post_norm).
+    if total_sq is None:
+        gnorm, clipped, post_norm = 0.0, 0, 0.0
+    else:
+        clipped_f = (
+            clipped_t.to(torch.float32) if clipped_t is not None
+            else total_sq.new_zeros(())
+        )
+        post_sq = post_sq if post_sq is not None else total_sq.new_zeros(())
+        vals = torch.stack((total_sq.sqrt(), clipped_f,
+                            post_sq.sqrt())).cpu().tolist()
+        gnorm, clipped_f, post_norm = vals[0], vals[1], vals[2]
+        clipped = int(clipped_f)
 
     top: list[tuple[str, float, float]] = []
     max_ratio = 0.0
@@ -147,16 +178,8 @@ def adaptive_clip_grad_(named_parameters, clip_factor: float = 0.01,
 
     backstop_scale = 0.0
     clipped_norm = 0.0
-    # норма после AGC — нужна и для backstop, и для статистики
+    # Норма после AGC уже посчитана в основном проходе.
     if clipped or (backstop and backstop > 0):
-        post_sq: Tensor | None = None
-        for _, p in params:
-            if p.grad is None:
-                continue
-            gsq = _sum_sq(p.grad)
-            post_sq = gsq if post_sq is None else post_sq + gsq
-        post_norm = float(post_sq.sqrt().item()) if post_sq is not None else 0.0
-
         # Страховка: AGC ограничивает каждый тензор относительно ||p||, но
         # при выбросе в одном слое суммарная норма может остаться огромной
         # (наблюдали 115 против обычных 0.5). Абсолютный предел на суммарную
