@@ -287,7 +287,9 @@ class TrainConfig:
     # После seq 8192 + grouped_mm пик помещается в 16 ГиБ без offload,
     # поэтому по умолчанию выключено.
     offload_activations: bool = False
-    torch_compile: bool = False
+    # Селективный torch.compile только MoE-блоков (dynamic=True): горячий
+    # блок быстрее ~25%, пик активаций существенно ниже; на CPU пропускается.
+    torch_compile: bool = True
 
     # EMA весов (держим в CPU RAM: без fp32 master-весов он реально спасает сходимость)
     use_ema: bool = True
