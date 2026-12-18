@@ -23,6 +23,7 @@ from torch.utils.checkpoint import checkpoint
 
 from .config import ModelConfig
 from .engram import EngramTable, ple_head_vocab_sizes
+from .fused_ce import fused_linear_cross_entropy
 from .fused_conv import fused_causal_conv_silu
 from .gated_delta import chunk_gated_delta
 
@@ -991,17 +992,10 @@ class MTPHead(nn.Module):
         return self.norm(out), aux
 
 
-# Чанк CE: логиты (chunk, vocab) в bf16 + fp32-копия внутри log_softmax.
-# 1024 при vocab 65536 — ~128 МиБ bf16 / ~256 МиБ fp32 на пике; меньше
-# запусков ядер и заметно полнее GEMM, чем при 256. На seq 8192 после
-# grouped_mm этот пик помещается в 16 ГиБ (граница проверяется бенчем).
-_CE_CHUNK = 1024
-
-
-def _ce_chunk(hidden: Tensor, weight: Tensor, labels: Tensor,
-              ignore_index: int) -> Tensor:
-    return F.cross_entropy(hidden @ weight.t(), labels,
-                           ignore_index=ignore_index, reduction="sum")
+# Чанк CE: логиты (chunk, vocab) в bf16; Triton-эпилог считает online-softmax,
+# loss и dlogits. 512 при vocab 65536 — ~64 МиБ на чанк; пик CE ~560 МиБ против
+# ~820 МиБ у checkpoint-пути. addmm_ для grad_weight без временного (V,H).
+_CE_CHUNK = 512
 
 
 def chunked_cross_entropy(hidden: Tensor, weight: Tensor, labels: Tensor,
@@ -1009,28 +1003,13 @@ def chunked_cross_entropy(hidden: Tensor, weight: Tensor, labels: Tensor,
                           chunk: int = _CE_CHUNK) -> Tensor:
     """Средний CE по словарю без материализации полного (T, vocab).
 
-    Логиты считаются чанками по токенам, и весь logits+CE для чанка завёрнут
-    в checkpoint: для backward он пересчитывается, а не хранится. Пиковая
-    память ~ chunk*vocab вместо T*vocab (V=65536, T=4096: ~64 МиБ вместо
-    512 МиБ на голову). Средний CE совпадает с F.cross_entropy(reduction="mean").
+    CUDA-путь — fused Triton-эпилог (см. fused_ce.py); CPU/неподдерживаемый
+    dtype — прежний чанковый torch-путь с checkpoint. Оба варианта дают тот же
+    средний CE и те же градиенты (с точностью до dtype).
     """
-    H = hidden.shape[-1]
-    h = hidden.reshape(-1, H)
-    y = labels.reshape(-1)
-    total = torch.zeros((), device=h.device, dtype=torch.float32)
-    use_ckpt = torch.is_grad_enabled()
-    for s in range(0, h.shape[0], chunk):
-        hc = h[s:s + chunk]
-        yc = y[s:s + chunk]
-        if use_ckpt:
-            # CE детерминирован: RNG-состояние для recompute не нужно.
-            l = checkpoint(_ce_chunk, hc, weight, yc, ignore_index,
-                           use_reentrant=False, preserve_rng_state=False)
-        else:
-            l = _ce_chunk(hc, weight, yc, ignore_index)
-        total = total + l.float()
-    denom = (y != ignore_index).sum().clamp_min(1).to(total.dtype)
-    return total / denom
+    return fused_linear_cross_entropy(
+        hidden, weight, labels, ignore_index=ignore_index, chunk=chunk
+    )
 
 
 class QwenMoE(nn.Module):
