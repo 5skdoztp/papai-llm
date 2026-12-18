@@ -302,15 +302,15 @@ class TrainConfig:
 
     # журналирование и чекпоинты
     log_interval: int = 10
-    eval_interval: int = 500
+    eval_interval: int = 1000
     # Eval намеренно считаем на 4096: те же окна, что и во всей истории
     # (Random(42) + seq_len), поэтому цифры сравнимы, и вдвое меньше
     # памяти, чем при обучении на seq 8192.
     eval_seq_len: int = 4096
     eval_batches: int = 100
-    save_interval: int = 500     # ~4.2 ч при 131k токенов/шаг и ~4.4k tok/s
+    save_interval: int = 1000     # ~4.2 ч при 131k токенов/шаг и ~4.4k tok/s
     # С PLE один чекпоинт ~17 ГБ (model.pt + engram.pt): 5 последних ≈ 85 ГБ.
-    keep_last: int = 5
+    keep_last: int = 3
     output_dir: str = "runs/papai03-moe-2b"
     block_size_cache_mb: int = 8192
 
