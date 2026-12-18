@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import math
 import os
 import random
@@ -480,6 +481,7 @@ class Trainer:
         кеш Dynamo (параметры и форма входа — аргументы графа). state_dict и
         имена параметров не меняются, поэтому чекпоинты/оптимизатор прежние.
         """
+        quiet_compile_warnings()
         print("torch.compile: MoE-блоки (dynamic=True)", flush=True)
         for layer in self.model.layers:
             layer.moe.forward = torch.compile(layer.moe.forward, dynamic=True)
@@ -760,6 +762,51 @@ class Trainer:
         del self.train_ds
         if self.eval_ds:
             del self.eval_ds
+
+
+class _DropMaxAutotuneWarning(logging.Filter):
+    """Не логировать информационный warning Inductor про max_autotune_gemm."""
+
+    _drop_max_autotune = True
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return (
+            "Not enough SMs to use max_autotune_gemm mode"
+            not in record.getMessage()
+        )
+
+
+def quiet_compile_warnings() -> None:
+    """Убрать известный шум компиляции torch.compile/Triton из stderr.
+
+    * ``torch._inductor.utils`` пишет warning про ``max_autotune_gemm`` на GPU
+      с <68 SM (у 4070 Ti SUPER 66 SM) — это не ошибка, а информация о
+      выборе fallback-режима.
+    * gcc при сборке ``__triton_launcher.c`` предупреждает о переопределении
+      ``_POSIX_C_SOURCE`` (pyconfig.h Python против glibc). Флаг ``-w``
+      глушит только warnings компилятора, ошибки сборки остаются видны.
+    """
+    log = logging.getLogger("torch._inductor.utils")
+    if not any(getattr(f, "_drop_max_autotune", False) for f in log.filters):
+        log.addFilter(_DropMaxAutotuneWarning())
+    try:
+        import triton.runtime.build as tb
+    except Exception:
+        return
+    orig = getattr(tb, "_build", None)
+    if orig is None or getattr(orig, "_quiet_build", False):
+        return
+
+    def _build_quiet(name, src, srcdir, library_dirs, include_dirs,
+                     libraries, ccflags):
+        flags = list(ccflags or [])
+        if "-w" not in flags:
+            flags.append("-w")
+        return orig(name, src, srcdir, library_dirs, include_dirs,
+                    libraries, flags)
+
+    _build_quiet._quiet_build = True
+    tb._build = _build_quiet
 
 
 def _wrap_ckpt(fn, checkpoint):
