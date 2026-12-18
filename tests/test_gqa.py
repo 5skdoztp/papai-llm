@@ -56,23 +56,26 @@ def main():
         max_position_embeddings=64,
     )
     cfg.validate()
-    torch.manual_seed(0)
-    m = GatedAttention(cfg).train()
-    x = torch.randn(1, 16, cfg.hidden_size, requires_grad=True)
-    positions = torch.arange(16).unsqueeze(0)
-    doc_ids = torch.zeros(1, 16, dtype=torch.long)
-    doc_ids[:, 8:] = 1
-    doc_ctx = (doc_ids, doc_segments_from_ids(doc_ids))
-    for ctx in (None, doc_ctx):
-        m.zero_grad(set_to_none=True)
-        x.grad = None
-        o_ref = old_attention(m, x, positions, ctx, 16)
-        g_ref = torch.autograd.grad(o_ref.square().mean(), [x, *m.parameters()])
-        o_new = m(x, positions, ctx, 16)
-        g_new = torch.autograd.grad(o_new.square().mean(), [x, *m.parameters()])
-        assert torch.allclose(o_ref, o_new, atol=1e-6, rtol=1e-5)
-        for a, b in zip(g_ref, g_new):
-            assert torch.allclose(a, b, atol=1e-5, rtol=1e-4)
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev in devices:
+        torch.manual_seed(0)
+        m = GatedAttention(cfg).to(dev).train()
+        x = torch.randn(1, 16, cfg.hidden_size, device=dev,
+                        requires_grad=True)
+        positions = torch.arange(16, device=dev).unsqueeze(0)
+        doc_ids = torch.zeros(1, 16, dtype=torch.long, device=dev)
+        doc_ids[:, 8:] = 1
+        doc_ctx = (doc_ids, doc_segments_from_ids(doc_ids))
+        for ctx in (None, doc_ctx):
+            o_ref = old_attention(m, x, positions, ctx, 16)
+            g_ref = torch.autograd.grad(o_ref.square().mean(),
+                                        [x, *m.parameters()])
+            o_new = m(x, positions, ctx, 16)
+            g_new = torch.autograd.grad(o_new.square().mean(),
+                                        [x, *m.parameters()])
+            assert torch.allclose(o_ref, o_new, atol=1e-6, rtol=1e-5), dev
+            for a, b in zip(g_ref, g_new):
+                assert torch.allclose(a, b, atol=1e-5, rtol=1e-4), dev
     print("OK: GQA enable_gqa == repeat_interleave (forward и градиенты)")
 
 

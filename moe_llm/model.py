@@ -300,7 +300,13 @@ class GatedAttention(nn.Module):
         if cache is None:
             # GQA без repeat_interleave: SDPA с enable_gqa читает K/V с nkv
             # головами напрямую, не материализуя repeats копий на 12 голов.
-            enable_gqa = self.repeats > 1
+            # На CPU оставляем прежний путь (repeat_interleave): выигрыш
+            # актуален для CUDA, а CPU-ветка SDPA иначе меняет округления.
+            use_gqa = self.repeats > 1 and x.is_cuda
+            if self.repeats > 1 and not use_gqa:
+                k = k.repeat_interleave(self.repeats, dim=1)
+                v = v.repeat_interleave(self.repeats, dim=1)
+            enable_gqa = use_gqa
             if doc_ctx is None:
                 o = F.scaled_dot_product_attention(
                     q, k, v, is_causal=True, scale=self.attn_scale,
