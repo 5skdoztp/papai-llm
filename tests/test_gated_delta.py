@@ -84,6 +84,26 @@ def main():
             status = "OK " if e_fl < 5e-2 else "FAIL"
             ok = ok and status == "OK "
             print(f"{status} fla vs naive: max_err={e_fl:.2e}  (torch-bf16: {e_tt:.2e})")
+
+            # in-kernel q/k L2norm == внешняя normalize в fp32 + fla
+            g = torch.Generator(device="cuda").manual_seed(19)
+            qr = torch.randn(2, 4, 128, 64, generator=g, device="cuda",
+                             dtype=torch.bfloat16)
+            kr = torch.randn(2, 4, 128, 64, generator=g, device="cuda",
+                             dtype=torch.bfloat16)
+            vr = torch.randn(2, 4, 128, 64, generator=g, device="cuda",
+                             dtype=torch.bfloat16)
+            al = -torch.rand(2, 4, 128, generator=g, device="cuda").float() * 0.1
+            be = torch.rand(2, 4, 128, generator=g, device="cuda").float()
+            qe = torch.nn.functional.normalize(qr.float(), p=2, dim=-1).to(vr.dtype)
+            ke = torch.nn.functional.normalize(kr.float(), p=2, dim=-1).to(vr.dtype)
+            o_ext = chunk_gated_delta(qe, ke, vr, al, be, use_fla=True)
+            o_ink = chunk_gated_delta(qr, kr, vr, al, be, use_fla=True,
+                                      use_qk_l2norm_in_kernel=True)
+            e_norm = (o_ext - o_ink).abs().max().item()
+            status = "OK " if e_norm < 2e-2 else "FAIL"
+            ok = ok and status == "OK "
+            print(f"{status} fla in-kernel qk l2norm: max_err={e_norm:.2e}")
         except ImportError:
             print("SKIP fla (не установлен)")
 

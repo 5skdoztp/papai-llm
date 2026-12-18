@@ -483,12 +483,6 @@ class GatedDeltaNet(nn.Module):
         q = q.view(B, T, self.nh, self.hd).transpose(1, 2)
         k = k.view(B, T, self.nh, self.hd).transpose(1, 2)
         v = v.view(B, T, self.nv, self.vd).transpose(1, 2)
-        # normalize считает во fp32 (устойчивее) и под autocast возвращает fp32;
-        # возвращаем q/k к dtype v, иначе fla получает смесь fp32/bf16
-        vdt = v.dtype
-        q = F.normalize(q.float(), p=2, dim=-1).to(vdt)
-        k = F.normalize(k.float(), p=2, dim=-1).to(vdt)
-
         dt = F.softplus(self.dt_proj(x))                          # (B,T,nv)
         a = -self.A_log.float().exp()                             # (nv,)
         alpha_log = (dt.float() * a[None, None]).transpose(1, 2)  # (B,nv,T)
@@ -514,14 +508,18 @@ class GatedDeltaNet(nn.Module):
                 alpha_log,
             )
         if cache is None:
-            o = chunk_gated_delta(q, k, v, alpha_log, beta,
-                                  chunk=self.cfg.linear_chunk_size)
+            o = chunk_gated_delta(
+                q, k, v, alpha_log, beta,
+                chunk=self.cfg.linear_chunk_size,
+                use_qk_l2norm_in_kernel=True,
+            )
         else:
             o, final_state = chunk_gated_delta(
                 q, k, v, alpha_log, beta,
                 chunk=self.cfg.linear_chunk_size,
                 initial_state=slot["state"],
                 output_final_state=True,
+                use_qk_l2norm_in_kernel=True,
             )
             slot["state"] = (
                 None if final_state is None else final_state.detach()

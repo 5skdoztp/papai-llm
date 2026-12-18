@@ -149,7 +149,8 @@ def _fla_available() -> bool:
 
 def chunk_gated_delta(q, k, v, alpha_log, beta, scale=None, chunk=64,
                       use_fla: bool | None = None, initial_state=None,
-                      output_final_state: bool = False):
+                      output_final_state: bool = False,
+                      use_qk_l2norm_in_kernel: bool = False):
     """Диспетчер: Triton-ядро fla (CUDA) -> torch-реализация (везде остальное).
 
     fla даёт на порядок меньшую константу на GPU (ядро вместо Python-цикла по
@@ -159,6 +160,10 @@ def chunk_gated_delta(q, k, v, alpha_log, beta, scale=None, chunk=64,
     ``initial_state``/``output_final_state`` — для инкрементального инференса.
     Наружный layout состояния единый: (B, H, V, K); fla внутри использует
     (B, H, K, V), поэтому на границе делаем transpose.
+
+    ``use_qk_l2norm_in_kernel``: q/k переданы ненормированными; fla нормирует
+    их внутри Triton-ядра (без внешних fp32-копий), а torch-фолбэк — тем же
+    fp32 L2-norm перед вызовом.
     """
     if use_fla is None:
         use_fla = q.is_cuda and _fla_available()
@@ -183,6 +188,7 @@ def chunk_gated_delta(q, k, v, alpha_log, beta, scale=None, chunk=64,
             g=g, beta=b, scale=scale,
             initial_state=init,
             output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
         )
         o = o.transpose(1, 2)
         if output_final_state:
@@ -190,6 +196,9 @@ def chunk_gated_delta(q, k, v, alpha_log, beta, scale=None, chunk=64,
                 final_state = final_state.transpose(-1, -2)
             return o, final_state
         return o
+    if use_qk_l2norm_in_kernel:
+        q = F.normalize(q.float(), p=2, dim=-1).to(v.dtype)
+        k = F.normalize(k.float(), p=2, dim=-1).to(v.dtype)
     return chunk_gated_delta_torch(
         q, k, v, alpha_log, beta, scale=scale, chunk=chunk,
         initial_state=initial_state, output_final_state=output_final_state,
