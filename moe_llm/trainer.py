@@ -661,7 +661,7 @@ class Trainer:
     def fit(self) -> None:
         tc = self.tc
         t0 = time.time()
-        self.run_steps = 0  # для честного tok/s после resume
+        self.run_steps = 0  # шагов в текущем интервале лога (для tok/s)
         stop_path = Path(tc.output_dir) / "STOP"
         tok_per_step = (
             tc.seq_len * tc.micro_batch_seqs * tc.gradient_accumulation_steps
@@ -687,8 +687,13 @@ class Trainer:
             self.balance_update(stats["loads"])
 
             if self.step % tc.log_interval == 0:
-                dt = time.time() - t0
+                now = time.time()
+                dt = now - t0
                 tps = self.run_steps * tok_per_step / dt if dt > 0 else 0
+                # tok/s — за прошедший интервал лога, а не среднее с resume:
+                # иначе холодная компиляция/старт искажают все следующие строки
+                t0 = now
+                self.run_steps = 0
                 ent = sum(_load_entropy(l) for l in stats["loads"]) / len(stats["loads"])
                 lr = self.opt.param_groups[0]["lr"]
                 mem = ""
