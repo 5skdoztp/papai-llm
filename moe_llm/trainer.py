@@ -463,7 +463,10 @@ class Trainer:
     def _enable_checkpointing(self):
         from torch.utils.checkpoint import checkpoint
 
-        for layer in self.model.layers:
+        tail = max(0, int(self.tc.decheckpoint_tail_layers))
+        layers = self.model.layers
+        n_ckpt = max(0, len(layers) - tail)
+        for layer in layers[:n_ckpt]:
             layer.forward = _wrap_ckpt(layer.forward, checkpoint)
         for head in self.model.mtp:
             head.layer.forward = _wrap_ckpt(head.layer.forward, checkpoint)

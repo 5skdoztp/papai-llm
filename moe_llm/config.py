@@ -290,6 +290,11 @@ class TrainConfig:
     # Селективный torch.compile только MoE-блоков (dynamic=True): горячий
     # блок быстрее ~25%, пик активаций существенно ниже; на CPU пропускается.
     torch_compile: bool = True
+    # Не оборачивать в activation checkpointing последние N слоёв: их
+    # активации освобождаются раньше и (с torch.compile MoE) не поднимают пик
+    # памяти, а recompute-проход для них исчезает: ~+8% скорости шага.
+    # 0 — чекпоинтить все слои, как раньше.
+    decheckpoint_tail_layers: int = 4
 
     # EMA весов (держим в CPU RAM: без fp32 master-весов он реально спасает сходимость)
     use_ema: bool = True
