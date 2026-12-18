@@ -482,13 +482,21 @@ class Trainer:
         имена параметров не меняются, поэтому чекпоинты/оптимизатор прежние.
         """
         quiet_compile_warnings()
-        print("torch.compile: MoE-блоки (dynamic=True)", flush=True)
+        print("torch.compile: MoE + GatedDeltaNet (dynamic=True)", flush=True)
         for layer in self.model.layers:
             layer.moe.forward = torch.compile(layer.moe.forward, dynamic=True)
+            if layer.is_linear:
+                layer.attn.forward = torch.compile(
+                    layer.attn.forward, dynamic=True
+                )
         for head in self.model.mtp:
             head.layer.moe.forward = torch.compile(
                 head.layer.moe.forward, dynamic=True
             )
+            if head.layer.is_linear:
+                head.layer.attn.forward = torch.compile(
+                    head.layer.attn.forward, dynamic=True
+                )
 
     # ---- шаг ----
     def _batch_cpu(self) -> tuple[torch.Tensor, torch.Tensor]:
