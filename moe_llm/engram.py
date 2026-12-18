@@ -27,6 +27,7 @@ gather-функция копит строки в плотный fp32-буфер,
 from __future__ import annotations
 
 import math
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import torch
@@ -273,6 +274,14 @@ class EngramTable:
         self.attach_step = 0
         # отдельный CUDA stream для асинхронного H2D готовых PLE-строк
         self._copy_streams: dict[int, torch.cuda.Stream] = {}
+        # асинхронное накопление backward-градиента PLE на CPU (CUDA D2H)
+        self._acc_executor: ThreadPoolExecutor | None = None
+        self._acc_futures: list = []
+        self._acc_error: BaseException | None = None
+        self._acc_copy_streams: dict[int, torch.cuda.Stream] = {}
+        self._acc_pool: list[Tensor] = []
+        self._acc_alloc: dict[tuple, int] = {}
+        self._acc_cond = threading.Condition()
 
     # ---- свойства ----
     @property
@@ -400,12 +409,88 @@ class EngramTable:
         return flat.view(B, T, self.output_dim)
 
     # ---- backward-накопление ----
+    def _acc_acquire_buf(self, shape: tuple) -> Tensor:
+        with self._acc_cond:
+            while True:
+                for i, b in enumerate(self._acc_pool):
+                    if tuple(b.shape) == shape:
+                        return self._acc_pool.pop(i)
+                if self._acc_alloc.get(shape, 0) < 2:
+                    self._acc_alloc[shape] = self._acc_alloc.get(shape, 0) + 1
+                    break
+                self._acc_cond.wait()
+        return torch.empty(shape, dtype=torch.bfloat16, pin_memory=True)
+
+    def _acc_release_buf(self, buf: Tensor) -> None:
+        with self._acc_cond:
+            self._acc_pool.append(buf)
+            self._acc_cond.notify()
+
+    def _acc_worker(self, idx: Tensor, buf: Tensor, done) -> None:
+        try:
+            done.synchronize()
+            self._grad.index_add_(0, idx, buf)
+        except BaseException as e:  # noqa: BLE001
+            self._acc_error = e
+        finally:
+            self._acc_release_buf(buf)
+
+    def _accumulate_cuda_async(self, idx: Tensor, grad_out: Tensor) -> None:
+        g = grad_out.detach().reshape(idx.numel(), self.width)
+        buf = self._acc_acquire_buf(tuple(g.shape))
+        device = g.device
+        key = (torch.cuda.current_device() if device.index is None
+               else int(device.index))
+        stream = self._acc_copy_streams.get(key)
+        if stream is None:
+            stream = torch.cuda.Stream(device=device)
+            self._acc_copy_streams[key] = stream
+        cur = torch.cuda.current_stream(device)
+        start = torch.cuda.Event()
+        start.record(cur)
+        with torch.cuda.stream(stream):
+            stream.wait_event(start)
+            buf.copy_(g, non_blocking=True)
+            done = torch.cuda.Event()
+            done.record(stream)
+        # g (градиент) читается на copy-stream; не даём аллокатору
+        # переиспользовать его память до завершения D2H-копии.
+        g.record_stream(stream)
+        if self._acc_executor is None:
+            self._acc_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="ple-grad"
+            )
+        self._acc_futures.append(
+            self._acc_executor.submit(self._acc_worker, idx, buf, done)
+        )
+
+    def flush_accumulate(self) -> None:
+        """Дождаться фонового CPU index_add_ всех накопленных градиентов."""
+        futs = self._acc_futures
+        self._acc_futures = []
+        for fut in futs:
+            fut.result()
+        if self._acc_error is not None:
+            err, self._acc_error = self._acc_error, None
+            raise err
+
     def accumulate(self, idx: Tensor, grad_out: Tensor) -> None:
         """Сложить строки градиента в плотный буфер (bf16: градиент и так
         приходит из модели в bf16, точнее не станет; зато буфер вдвое меньше
-        и не нужен fp32-cast на каждый микробатч)."""
+        и не нужен fp32-cast на каждый микробатч).
+
+        На CUDA D2H-копия идёт на copy-stream, а CPU ``index_add_`` — в
+        отдельном потоке, перекрываясь с GPU следующего микробатча. Порядок
+        накопления и арифметика те же: один воркер обрабатывает микробатчи
+        строго по очереди; перед ``step``/``zero_grad`` вызывается
+        ``flush_accumulate``.
+        """
         if self._grad is None:
             self._grad = torch.zeros(self.rows, self.width, dtype=torch.bfloat16)
+        if grad_out.device.type == "cuda":
+            self._accumulate_cuda_async(idx, grad_out)
+            self._pending.append(idx)
+            return
         g = grad_out.detach().to("cpu", torch.bfloat16).reshape(idx.numel(), self.width)
         self._grad.index_add_(0, idx, g)
         self._pending.append(idx)
@@ -413,6 +498,7 @@ class EngramTable:
     def zero_grad(self) -> None:
         """Сбросить весь накопленный градиент (в обучении не нужно: step
         обнуляет только затронутые строки)."""
+        self.flush_accumulate()
         if self._grad is not None:
             self._grad.zero_()
         self._pending.clear()
@@ -427,6 +513,7 @@ class EngramTable:
         случайных обращений к 6-гигабайтным тензорам всего 5 проходов
         (p32 чтение/запись, bf16-таблица, m, v), а не по одному на элемент.
         """
+        self.flush_accumulate()
         if self._grad is None or not self._pending:
             return 0
         idx = torch.unique(torch.cat(self._pending))

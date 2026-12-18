@@ -221,6 +221,7 @@ def test_cuda_prepared_pinned_and_stream():
     finally:
         pf.close()
     assert abs(float(out["loss"].item()) - ref_loss) < 2e-2
+    model.engram.flush_accumulate()
     assert torch.equal(model.engram._pending[0], ref_idx)
     assert torch.equal(model.engram._grad, ref_grad)
     print("OK: CUDA prepared pinned/copy-stream PLE == синхронный путь")
