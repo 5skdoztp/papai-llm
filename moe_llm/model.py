@@ -23,6 +23,7 @@ from torch.utils.checkpoint import checkpoint
 
 from .config import ModelConfig
 from .engram import EngramTable, ple_head_vocab_sizes
+from .fused_conv import fused_causal_conv_silu
 from .gated_delta import chunk_gated_delta
 
 
@@ -428,15 +429,14 @@ class GatedDeltaNet(nn.Module):
             proj[..., 2 * self.q_dim + self.v_dim :],
         )
         # depthwise causal conv1d по q,k,v (без смешивания документов)
-        raw_seq = torch.cat((q, k, v), dim=-1).transpose(1, 2)  # (B, C, T)
+        raw_btc = torch.cat((q, k, v), dim=-1)  # (B, T, C)
         if cache is None:
-            if doc_ctx is None:
-                seq = F.pad(raw_seq, (self.cfg.linear_conv_kernel - 1, 0))
-                seq = F.silu(self.conv(seq))
-            else:
-                seq = F.silu(doc_conv1d(raw_seq, self.conv.weight, doc_ctx[0],
-                                        dilation=1, segments=doc_ctx[1]))
+            doc_ids = None if doc_ctx is None else doc_ctx[0]
+            seq = fused_causal_conv_silu(
+                raw_btc, self.conv.weight, doc_ids=doc_ids, dilation=1
+            )
         else:
+            raw_seq = raw_btc.transpose(1, 2)  # (B, C, T)
             if layer_id is None:
                 raise ValueError("layer_id обязателен при cache")
             slot = cache.delta[layer_id]
@@ -477,7 +477,7 @@ class GatedDeltaNet(nn.Module):
                     ).detach()
                 seq = F.silu(conv_out)
                 slot["conv_hist"] = new_hist
-        seq = seq.transpose(1, 2)
+            seq = seq.transpose(1, 2)
         q, k, v = seq.split((self.q_dim, self.q_dim, self.v_dim), dim=-1)
 
         q = q.view(B, T, self.nh, self.hd).transpose(1, 2)
@@ -821,21 +821,15 @@ class PLELayer(nn.Module):
 
         # causal depthwise conv (dilation = размер n-граммы) с silu;
         # на границах документов "прошлое" обнуляется
-        conv_in = self.norm_conv(gated).transpose(1, 2)
+        conv_btc = self.norm_conv(gated)
         if cache is None:
-            if doc_ctx is None:
-                pad = (self.conv_kernel - 1) * self.conv_dilation
-                conv_in = F.pad(conv_in, (pad, 0))
-                conv_out = F.conv1d(
-                    conv_in, self.conv1d.weight, None,
-                    dilation=self.conv_dilation, groups=self.hidden_size,
-                )
-            else:
-                conv_out = doc_conv1d(conv_in, self.conv1d.weight, doc_ctx[0],
-                                      dilation=self.conv_dilation,
-                                      segments=doc_ctx[1])
-            conv_out = F.silu(conv_out[:, :, :x.shape[1]]).transpose(1, 2)
+            doc_ids = None if doc_ctx is None else doc_ctx[0]
+            conv_out = fused_causal_conv_silu(
+                conv_btc, self.conv1d.weight, doc_ids=doc_ids,
+                dilation=self.conv_dilation,
+            )
         else:
+            conv_in = conv_btc.transpose(1, 2)
             if layer_id is None:
                 raise ValueError("layer_id обязателен при cache")
             B = x.shape[0]
