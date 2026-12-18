@@ -12,7 +12,13 @@ import torch
 from moe_llm.config import ModelConfig, TrainConfig
 from moe_llm.model import QwenMoE
 from moe_llm.optimizer import EMA, Int8AdamW
-from moe_llm.trainer import latest_ckpt, load_ckpt, save_ckpt
+from moe_llm.trainer import (
+    _combine_gate_up_opt_state,
+    _opt_param_name_groups,
+    latest_ckpt,
+    load_ckpt,
+    save_ckpt,
+)
 
 
 def tiny_config() -> ModelConfig:
@@ -44,6 +50,180 @@ def make_objs(mc):
     ema = EMA(model, 0.99)
     rng = random.Random(1234)
     return model, opt, ema, rng
+
+
+
+def split_legacy_state(state: dict) -> dict:
+    """Обратное преобразование новых весов к старому формату gate/up."""
+    out = {}
+    for k, v in state.items():
+        if k.endswith(".experts.gate_up"):
+            half = v.shape[1] // 2
+            prefix = k[: -len("gate_up")]
+            out[prefix + "gate"] = v[:, :half].clone()
+            out[prefix + "up"] = v[:, half:].clone()
+        else:
+            out[k] = v.clone()
+    return out
+
+
+def split_legacy_opt_state(opt_state: dict, model: QwenMoE) -> dict:
+    """Обратное преобразование состояний Int8AdamW под старые gate/up."""
+    from moe_llm.optimizer import BLOCK
+
+    old_groups = _opt_param_name_groups(model, legacy_gate_up=True)
+    new_groups = _opt_param_name_groups(model, legacy_gate_up=False)
+    old_flat = [n for g in old_groups for n in g]
+    new_flat = [n for g in new_groups for n in g]
+    new_index = {n: i for i, n in enumerate(new_flat)}
+    new_state = {int(k): v for k, v in opt_state["state"].items()}
+    state: dict[int, dict] = {}
+    for oi, name in enumerate(old_flat):
+        is_gate = name.endswith(".experts.gate")
+        is_up = name.endswith(".experts.up")
+        if not (is_gate or is_up):
+            state[oi] = new_state[new_index[name]]
+            continue
+        prefix, suffix = name.rsplit(".", 1)
+        combined = prefix + ".gate_up"
+        st = new_state[new_index[combined]]
+        p = dict(model.named_parameters())[combined]
+        E = p.shape[0]
+        per_exp = (p.shape[1] // 2) * p.shape[2]
+        assert per_exp % BLOCK == 0  # tiny_config выровнен под блок
+        gpe = per_exp // BLOCK
+        old = {
+            "numel": E * per_exp,
+            "n_blocks": E * gpe,
+            "step": st["step"],
+        }
+        for q in ("m_q", "l_q"):
+            full = st[q].view(E, 2 * gpe, BLOCK)
+            part = full[:, :gpe] if suffix == "gate" else full[:, gpe:]
+            old[q] = part.reshape(-1).clone()
+        for k in ("m_s", "l_s"):
+            full = st[k].view(E, 2 * gpe)
+            part = full[:, :gpe] if suffix == "gate" else full[:, gpe:]
+            old[k] = part.reshape(-1).clone()
+        state[oi] = old
+    groups = []
+    start = 0
+    for pg, names in zip(opt_state["param_groups"], old_groups):
+        npg = dict(pg)
+        npg["params"] = list(range(start, start + len(names)))
+        start += len(names)
+        groups.append(npg)
+    return {"state": state, "param_groups": groups}
+
+
+def test_legacy_gate_up_checkpoint():
+    """Старый чекпоинт (gate/up + состояния Adam/EMA) грузится без потерь."""
+    mc = tiny_config()
+    mc.validate()
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        tc = TrainConfig(output_dir=str(td), keep_last=2, use_ema=True)
+        model, opt, ema, rng = make_objs(mc)
+        torch.manual_seed(7)
+        ids = torch.randint(0, mc.vocab_size, (2, 32))
+        out = model(ids, labels=ids)
+        loss = out["loss"] + 0.1 * sum(out["mtp_losses"].values())
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        ema.update(model)
+        new_dir = save_ckpt(model, opt, ema, tc, 5, rng, [loss.item()])
+        payload = torch.load(new_dir / "model.pt", map_location="cpu",
+                             weights_only=False)
+        legacy = dict(payload)
+        legacy["model"] = split_legacy_state(payload["model"])
+        legacy["ema"] = split_legacy_state(payload["ema"])
+        legacy["optimizer"] = split_legacy_opt_state(payload["optimizer"], model)
+        assert any(k.endswith(".experts.gate") for k in legacy["model"])
+        assert not any(k.endswith(".experts.gate_up") for k in legacy["model"])
+        old_dir = td / "legacy"
+        old_dir.mkdir()
+        torch.save(legacy, old_dir / "model.pt")
+
+        def load_from(path):
+            m, o, e, r = make_objs(mc)
+            step = load_ckpt(str(path), m, o, e, r)
+            return step, m, o, e, r
+
+        step_a, m_a, o_a, e_a, r_a = load_from(new_dir / "model.pt")
+        step_b, m_b, o_b, e_b, r_b = load_from(old_dir / "model.pt")
+        assert step_a == step_b == 5
+        assert r_a.getstate() == r_b.getstate()
+        sd_a, sd_b = m_a.state_dict(), m_b.state_dict()
+        assert set(sd_a) == set(sd_b)
+        for k in sd_a:
+            assert torch.equal(sd_a[k], sd_b[k]), f"вес не совпал: {k}"
+        for k in e_a.shadow:
+            assert torch.equal(e_a.shadow[k], e_b.shadow[k]), f"EMA не совпала: {k}"
+        new_groups = _opt_param_name_groups(m_a, legacy_gate_up=False)
+        names = [n for g in new_groups for n in g]
+        params_a = dict(m_a.named_parameters())
+        params_b = dict(m_b.named_parameters())
+        for name in names:
+            sa = o_a.state.get(params_a[name])
+            sb = o_b.state.get(params_b[name])
+            assert sa is not None and sb is not None, name
+            assert set(sa) == set(sb), (name, sa.keys(), sb.keys())
+            for k in sa:
+                if torch.is_tensor(sa[k]):
+                    assert torch.equal(sa[k], sb[k]), f"оптимизатор: {name}.{k}"
+                else:
+                    assert sa[k] == sb[k], f"оптимизатор: {name}.{k}"
+        # один шаг из восстановленного состояния должен совпасть точно
+        for m, o in ((m_a, o_a), (m_b, o_b)):
+            o.zero_grad(set_to_none=True)
+            loss = m(ids, labels=ids)["loss"]
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
+            o.step()
+        for k in sd_a:
+            assert torch.equal(m_a.state_dict()[k], m_b.state_dict()[k]), k
+        print("OK: legacy gate/up checkpoint (веса, optimizer, EMA) == новый")
+
+
+def test_legacy_opt_unaligned_blocks():
+    """Блоки квантования Int8AdamW не выровнены на per-expert размер."""
+    from moe_llm.optimizer import BLOCK, QMAX
+
+    torch.manual_seed(0)
+    E, ffn, H = 3, 8, 16
+    n = E * ffn * H
+    nb = (n + BLOCK - 1) // BLOCK
+
+    def make_state():
+        return {
+            "numel": n, "n_blocks": nb, "step": 7,
+            "m_q": torch.randint(-127, 128, (nb * BLOCK,), dtype=torch.int8),
+            "m_s": torch.rand(nb, dtype=torch.float32) + 0.1,
+            "l_q": torch.randint(-127, 128, (nb * BLOCK,), dtype=torch.int8),
+            "l_s": torch.rand(nb, dtype=torch.float32) + 0.1,
+        }
+
+    sg, su = make_state(), make_state()
+    p = torch.empty(E, 2 * ffn, H)
+    out = _combine_gate_up_opt_state(sg, su, p)
+    out_nb = (2 * n + BLOCK - 1) // BLOCK
+    assert out["numel"] == 2 * n
+    assert out["n_blocks"] == out_nb, (out["n_blocks"], out_nb)
+    assert out["m_q"].numel() == out_nb * BLOCK
+    assert out["l_q"].numel() == out_nb * BLOCK
+
+    def dequant(q, s, total):
+        return (q.view(-1, BLOCK).float() * (s.float() / QMAX)[:, None]).reshape(-1)[:total]
+
+    gm = dequant(sg["m_q"], sg["m_s"], n).view(E, ffn, H)
+    um = dequant(su["m_q"], su["m_s"], n).view(E, ffn, H)
+    expected = torch.cat((gm, um), dim=1).reshape(-1)
+    got = dequant(out["m_q"], out["m_s"], 2 * n)
+    assert torch.allclose(got, expected, rtol=2e-2, atol=2e-2), (
+        (got - expected).abs().max().item()
+    )
 
 
 def main():
@@ -143,6 +323,8 @@ def main():
                 ["step-30", "step-40", "step-55"]
             print("OK: ротация защищает только что сохранённый внеплановый")
 
+    test_legacy_gate_up_checkpoint()
+    test_legacy_opt_unaligned_blocks()
     print("ALL OK: чекпоинты")
 
 

@@ -18,8 +18,8 @@ from .clipping import adaptive_clip_grad_
 from .config import ModelConfig, TrainConfig
 from .data import MmapDataset
 from .engram import PLEPrefetcher
-from .model import QwenMoE
-from .optimizer import EMA, Int8AdamW
+from .model import QwenMoE, upgrade_legacy_gate_up_state_dict
+from .optimizer import BLOCK, QMAX, EMA, Int8AdamW, _quantize_absmax
 
 
 # ---------- расписание ----------
@@ -156,11 +156,152 @@ def shutil_rmtree(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
 
 
+def _is_nodecay_param(name: str, p: torch.Tensor) -> bool:
+    return p.dim() <= 1 or "A_log" in name or "bias" in name or "router" in name
+
+
+def _opt_param_name_groups(model: QwenMoE, legacy_gate_up: bool = False):
+    """Имена параметров в порядке групп Int8AdamW (decay, nodecay).
+
+    Для старого чекпоинта experts.gate_up раскладывается обратно на два
+    имени experts.gate/experts.up, чтобы восстановить порядок индексов
+    состояний оптимизатора.
+    """
+    decay: list[str] = []
+    nodecay: list[str] = []
+    for name, p in model.named_parameters():
+        if not p.requires_grad or _is_engram_key(name):
+            continue
+        if legacy_gate_up and name.endswith(".experts.gate_up"):
+            prefix = name[: -len("gate_up")]
+            for suffix in ("gate", "up"):
+                old_name = prefix + suffix
+                (nodecay if _is_nodecay_param(old_name, p) else decay).append(old_name)
+        else:
+            (nodecay if _is_nodecay_param(name, p) else decay).append(name)
+    return [decay, nodecay]
+
+
+def _pack_quantized_flat(vals: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    n = vals.numel()
+    nb = (n + BLOCK - 1) // BLOCK
+    pad = nb * BLOCK - n
+    if pad:
+        vals = torch.cat((vals, vals.new_zeros(pad)))
+    return _quantize_absmax(vals.view(nb, BLOCK))
+
+
+def _combine_gate_up_opt_state(stg: dict, stu: dict,
+                               param: torch.Tensor) -> dict:
+    """Собирает состояния gate и up в состояние объединённого gate_up.
+
+    При выравнивании на BLOCK (рабочая конфигурация: 256*1536=393216 кратно
+    2048) блоки просто переставляются без переквантования. Иначе значения
+    распаковываются и квантуются заново уже по блокам gate_up.
+    """
+    n_g = int(stg["numel"])
+    n_u = int(stu["numel"])
+    if n_g != n_u:
+        raise RuntimeError(f"размеры gate/up в оптимизаторе не совпадают: {n_g} != {n_u}")
+    E = int(param.shape[0])
+    if n_g % E:
+        raise RuntimeError(f"numel gate={n_g} не делится на число экспертов {E}")
+    per_exp = n_g // E
+    out = {
+        "numel": n_g + n_u,
+        "step": stg.get("step", stu.get("step", 0)),
+    }
+    if "m_f" in stg:
+        gm = stg["m_f"].view(E, per_exp)
+        um = stu["m_f"].view(E, per_exp)
+        out["m_f"] = torch.cat((gm, um), dim=1).reshape(-1).clone()
+        gv = stg["v_f"].view(E, per_exp)
+        uv = stu["v_f"].view(E, per_exp)
+        out["v_f"] = torch.cat((gv, uv), dim=1).reshape(-1).clone()
+        return out
+    out["n_blocks"] = (out["numel"] + BLOCK - 1) // BLOCK
+    if per_exp % BLOCK == 0:
+        gpe = per_exp // BLOCK
+
+        def merge_blocks(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return torch.cat(
+                (a.view(E, gpe, BLOCK), b.view(E, gpe, BLOCK)), dim=1
+            ).reshape(-1)
+
+        def merge_scales(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return torch.cat((a.view(E, gpe), b.view(E, gpe)), dim=1).reshape(-1)
+
+        out["m_q"] = merge_blocks(stg["m_q"], stu["m_q"])
+        out["m_s"] = merge_scales(stg["m_s"], stu["m_s"])
+        out["l_q"] = merge_blocks(stg["l_q"], stu["l_q"])
+        out["l_s"] = merge_scales(stg["l_s"], stu["l_s"])
+        return out
+
+    def dequant(q: torch.Tensor, s: torch.Tensor, n: int) -> torch.Tensor:
+        return (
+            q.view(-1, BLOCK).float() * (s.float() / QMAX).unsqueeze(1)
+        ).reshape(-1)[:n]
+
+    gm = dequant(stg["m_q"], stg["m_s"], n_g).view(E, per_exp)
+    um = dequant(stu["m_q"], stu["m_s"], n_u).view(E, per_exp)
+    gl = dequant(stg["l_q"], stg["l_s"], n_g).view(E, per_exp)
+    ul = dequant(stu["l_q"], stu["l_s"], n_u).view(E, per_exp)
+    m_flat = torch.cat((gm, um), dim=1).reshape(-1)
+    l_flat = torch.cat((gl, ul), dim=1).reshape(-1)
+    m_q, m_s = _pack_quantized_flat(m_flat)
+    l_q, l_s = _pack_quantized_flat(l_flat)
+    out.update(m_q=m_q, m_s=m_s, l_q=l_q, l_s=l_s)
+    return out
+
+
+def _convert_legacy_optimizer_state(opt_state: dict, model: QwenMoE) -> dict:
+    """Переиндексирует состояния Int8AdamW под объединённый gate_up."""
+    old_groups = _opt_param_name_groups(model, legacy_gate_up=True)
+    new_groups = _opt_param_name_groups(model, legacy_gate_up=False)
+    old_flat = [n for g in old_groups for n in g]
+    new_flat = [n for g in new_groups for n in g]
+    new_index = {n: i for i, n in enumerate(new_flat)}
+    old_state = {int(k): v for k, v in opt_state.get("state", {}).items()}
+    new_state: dict[int, dict] = {}
+    pending: dict[str, dict[str, dict]] = {}
+    for i, name in enumerate(old_flat):
+        st = old_state.get(i)
+        if st is None:
+            continue
+        if name.endswith(".experts.gate") or name.endswith(".experts.up"):
+            prefix, suffix = name.rsplit(".", 1)
+            pending.setdefault(prefix + ".gate_up", {})[suffix] = st
+        else:
+            ni = new_index.get(name)
+            if ni is not None:
+                new_state[ni] = st
+    params_by_name = dict(model.named_parameters())
+    for name, pair in pending.items():
+        ni = new_index.get(name)
+        if ni is None or "gate" not in pair or "up" not in pair:
+            continue
+        new_state[ni] = _combine_gate_up_opt_state(
+            pair["gate"], pair["up"], params_by_name[name]
+        )
+    new_param_groups = []
+    start = 0
+    for old_pg, names in zip(opt_state.get("param_groups", []), new_groups):
+        pg = dict(old_pg)
+        pg["params"] = list(range(start, start + len(names)))
+        start += len(names)
+        new_param_groups.append(pg)
+    out = dict(opt_state)
+    out["state"] = new_state
+    out["param_groups"] = new_param_groups
+    return out
+
+
 def load_ckpt(path: str, model: QwenMoE, opt: Int8AdamW | None, ema: EMA | None,
               rng: random.Random,
               engram_opt: torch.optim.Optimizer | None = None) -> int:
     state = torch.load(path, map_location="cpu", weights_only=False)
-    res = model.load_state_dict(state["model"], strict=False)
+    model_state, legacy_gate_up = upgrade_legacy_gate_up_state_dict(state["model"])
+    res = model.load_state_dict(model_state, strict=False)
     model.router_bias_fp32()
     # router_bias — persistent-буфер, появившийся позже; его отсутствие в
     # старом чекпоинте допустимо (начнём с нулей). engram-проекции тоже новые:
@@ -175,12 +316,18 @@ def load_ckpt(path: str, model: QwenMoE, opt: Int8AdamW | None, ema: EMA | None,
             f"нет ключей {missing[:5]}, лишние {unexpected[:5]}"
         )
     if opt is not None and state.get("optimizer"):
+        opt_state = state["optimizer"]
+        if legacy_gate_up:
+            opt_state = _convert_legacy_optimizer_state(opt_state, model)
         try:
-            opt.load_state_dict(state["optimizer"])
+            opt.load_state_dict(opt_state)
         except Exception as e:  # noqa: BLE001
             print(f"предупреждение: состояния оптимизатора не восстановлены: {e}")
     if ema is not None and state.get("ema"):
-        ema.load_state_dict(state["ema"])
+        ema_state = state["ema"]
+        if legacy_gate_up:
+            ema_state, _ = upgrade_legacy_gate_up_state_dict(ema_state)
+        ema.load_state_dict(ema_state)
     try:
         rng.setstate(state["rng_python"])
     except Exception:  # noqa: BLE001

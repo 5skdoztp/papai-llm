@@ -20,7 +20,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from .config import ModelConfig
-from .model import QwenMoE
+from .model import QwenMoE, upgrade_legacy_gate_up_state_dict
 
 _DTYPES = {
     "bfloat16": torch.bfloat16,
@@ -136,8 +136,10 @@ def load_model(ckpt: str | Path | None = None, device: str = "cuda",
     if use_ema and state.get("ema"):
         own = model.state_dict()
         merged = dict(own)
-        # EMA хранит только обучаемые параметры; буферы (router_bias) — из raw
-        merged.update({k: v for k, v in state["ema"].items() if k in own})
+        # EMA хранит только обучаемые параметры; буферы (router_bias) — из raw.
+        # Старые чекпоинты хранят experts.gate/up раздельно — объединяем.
+        ema_state, _ = upgrade_legacy_gate_up_state_dict(state["ema"])
+        merged.update({k: v for k, v in ema_state.items() if k in own})
         model.load_state_dict(merged, strict=False)
         used_ema = True
     del state

@@ -229,7 +229,42 @@ def main():
             raw["embed_tokens.weight"].float() * 0.5,
             rtol=1e-2, atol=1e-3,
         )
-    print("OK: load_model (raw + EMA, sidecar, fallback, проверка ключей)")
+
+        # старый формат чекпоинта: experts.gate/up раздельно, в т.ч. в EMA
+        def to_legacy(sd):
+            out = {}
+            for k, v in sd.items():
+                if k.endswith(".experts.gate_up"):
+                    half = v.shape[1] // 2
+                    pref = k[: -len("gate_up")]
+                    out[pref + "gate"] = v[:, :half].clone()
+                    out[pref + "up"] = v[:, half:].clone()
+                else:
+                    out[k] = v.clone()
+            return out
+
+        legacy_raw, legacy_ema = to_legacy(raw), to_legacy(ema)
+        torch.save({"step": 42, "model": legacy_raw, "ema": legacy_ema},
+                   td / "legacy_model.pt")
+        m_lr, _, _ = load_model(td / "legacy_model.pt", device="cpu",
+                                dtype="float32")
+        assert torch.isfinite(m_lr(ids, use_mtp=False)["logits"]).all()
+        assert torch.equal(
+            m_lr.state_dict()["layers.0.moe.experts.gate_up"],
+            raw["layers.0.moe.experts.gate_up"].float(),
+        )
+        m_le, _, meta_le = load_model(td / "legacy_model.pt", device="cpu",
+                                      dtype="float32", use_ema=True)
+        assert meta_le["ema"] is True
+        got_gu = m_le.state_dict()["layers.0.moe.experts.gate_up"]
+        expected_gu = torch.cat((
+            legacy_ema["layers.0.moe.experts.gate"],
+            legacy_ema["layers.0.moe.experts.up"],
+        ), dim=1).float()
+        assert torch.allclose(got_gu, expected_gu, rtol=0, atol=0), (
+            "legacy EMA для experts.gate_up не применилась"
+        )
+    print("OK: load_model (raw + EMA, sidecar, fallback, legacy gate/up)")
 
     print("ALL OK: инференс")
 

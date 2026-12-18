@@ -11,6 +11,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import torch
+import torch.nn.functional as F
 
 from moe_llm.config import ModelConfig
 from moe_llm.model import MoEBlock
@@ -73,7 +74,14 @@ def reference(block, x):
     ws = w.reshape(-1)[order]
     padded = rep.new_zeros(cfg.num_experts * maxc, H)
     padded[slot] = rep
-    out = block.experts(padded.view(cfg.num_experts, maxc, H)).view(
+    # Старая математика: отдельные gate/up, два матмула (weights — из
+    # объединённого gate_up, но строки/эксперты те же).
+    padded3 = padded.view(cfg.num_experts, maxc, H)
+    gate, up = block.experts.gate_up.chunk(2, dim=1)
+    h = F.silu(padded3 @ gate.transpose(1, 2)) * (
+        padded3 @ up.transpose(1, 2)
+    )
+    out = (h @ block.experts.down.transpose(1, 2)).view(
         cfg.num_experts * maxc, H
     )
     out = (out[slot] * ws.unsqueeze(-1)).to(x2d.dtype)

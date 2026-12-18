@@ -544,22 +544,58 @@ class Expert(nn.Module):
 class Experts(nn.Module):
     """Все маршрутизируемые эксперты как один набор 3D-тензоров.
 
-    Именно так их удобно считать группированным bmm: никаких stack-копий весов
-    (иначе на каждом слое аллоцировалась бы полная копия экспертной сетки).
+    gate и up хранятся одним параметром (E, 2*ffn, hidden): так их можно
+    посчитать одним grouped_mm, который читает x_sorted один раз вместо двух.
+    Колонки 0..ffn-1 — gate, ffn..2*ffn-1 — up.
     """
 
     def __init__(self, n: int, hidden: int, ffn: int):
         super().__init__()
         d = 1.0 / math.sqrt(hidden)
-        self.gate = nn.Parameter(torch.empty(n, ffn, hidden))
-        self.up = nn.Parameter(torch.empty(n, ffn, hidden))
+        self.gate_up = nn.Parameter(torch.empty(n, 2 * ffn, hidden))
         self.down = nn.Parameter(torch.empty(n, hidden, ffn))
-        for p in (self.gate, self.up, self.down):
-            nn.init.normal_(p, std=d)
+        # Инициализируем в прежнем порядке (сначала все gate, потом все up):
+        # так свежая модель совпадает со старой до бита, включая RNG-поток.
+        half = torch.empty(n, ffn, hidden, device=self.gate_up.device,
+                           dtype=self.gate_up.dtype)
+        with torch.no_grad():
+            for sl in (slice(0, ffn), slice(ffn, 2 * ffn)):
+                nn.init.normal_(half, std=d)
+                self.gate_up[:, sl].copy_(half)
+            nn.init.normal_(self.down, std=d)
 
     def forward(self, x: Tensor) -> Tensor:  # x: (E, C, H) -> (E, C, H)
-        h = F.silu(x @ self.gate.transpose(1, 2)) * (x @ self.up.transpose(1, 2))
+        gu = x @ self.gate_up.transpose(1, 2)
+        gate, up = gu.chunk(2, dim=-1)
+        h = F.silu(gate) * up
         return h @ self.down.transpose(1, 2)
+
+
+def upgrade_legacy_gate_up_state_dict(state_dict):
+    """Совместимость чекпоинтов: старые отдельные experts.gate/up -> gate_up.
+
+    Возвращает (state_dict, changed). Новые чекпоинты уже содержат gate_up и
+    проходят без копирования. Старые ключи объединяются по dim=1 точно так же,
+    как их видит новый Experts (сначала gate, потом up на каждого эксперта).
+    """
+    if not any(k.endswith(".experts.gate") for k in state_dict):
+        return state_dict, False
+    out = dict(state_dict)
+    changed = False
+    for key in list(state_dict.keys()):
+        if not key.endswith(".experts.gate"):
+            continue
+        prefix = key[: -len("gate")]
+        up_key = prefix + "up"
+        new_key = prefix + "gate_up"
+        if up_key in state_dict and new_key not in state_dict:
+            out[new_key] = torch.cat(
+                (state_dict[key], state_dict[up_key]), dim=1
+            )
+            del out[key]
+            del out[up_key]
+            changed = True
+    return out, changed
 
 
 def _valid_grouped_mm_stride(mat: Tensor) -> bool:
@@ -753,12 +789,12 @@ class MoEBlock(nn.Module):
             # Строки уже сгруппированы по экспертам; grouped_mm считает только
             # реальные токены (никаких padded-буферов E*maxc).
             x_sorted = x2d[src].contiguous()
-            gate = _grouped_mm(
-                x_sorted, self.experts.gate.transpose(1, 2), offs
+            # gate и up одним grouped_mm: x_sorted читается один раз, меньше
+            # вызовов и пиковая память ниже, чем у двух отдельных матмулов.
+            gu = _grouped_mm(
+                x_sorted, self.experts.gate_up.transpose(1, 2), offs
             )
-            up = _grouped_mm(
-                x_sorted, self.experts.up.transpose(1, 2), offs
-            )
+            gate, up = gu.chunk(2, dim=-1)
             h = F.silu(gate) * up
             o = _grouped_mm(h, self.experts.down.transpose(1, 2), offs)
             o = o * w_sorted.unsqueeze(-1)
@@ -1031,9 +1067,23 @@ class QwenMoE(nn.Module):
             else nn.Linear(cfg.hidden_size, cfg.vocab_size, bias=False)
         )
         self.apply(self._init)
-        for p in self.parameters():
-            if p.dim() >= 2:
-                nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * cfg.num_hidden_layers))
+        std = 0.02 / math.sqrt(2 * cfg.num_hidden_layers)
+        for name, p in self.named_parameters():
+            if p.dim() < 2:
+                continue
+            if name.endswith(".experts.gate_up"):
+                # Прежняя модель имела отдельные gate и up: сохраняем тот же
+                # порядок случайных чисел (все gate, затем все up), чтобы
+                # свежая инициализация не менялась после объединения.
+                e, two_f, h = p.shape
+                half = torch.empty(e, two_f // 2, h, device=p.device,
+                                   dtype=p.dtype)
+                with torch.no_grad():
+                    for sl in (slice(0, two_f // 2), slice(two_f // 2, two_f)):
+                        nn.init.normal_(half, mean=0.0, std=std)
+                        p[:, sl].copy_(half)
+            else:
+                nn.init.normal_(p, mean=0.0, std=std)
         # PLE conv должен стартовать нулевым (Qwen4): общий re-init выше
         # трогает все dim>=2, поэтому возвращаем нули точечно.
         for layer in self.layers:
@@ -1047,6 +1097,12 @@ class QwenMoE(nn.Module):
                 nn.init.zeros_(m.bias)
         elif isinstance(m, nn.Embedding):
             nn.init.normal_(m.weight, std=0.02)
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        # Старые чекпоинты хранили experts.gate и experts.up раздельно;
+        # собираем их в один gate_up без изменения математики.
+        state_dict, _ = upgrade_legacy_gate_up_state_dict(state_dict)
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     def router_bias_fp32(self) -> None:
         """Оставить router_bias в fp32 после .to(bf16)/resume.

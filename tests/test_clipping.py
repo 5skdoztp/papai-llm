@@ -169,6 +169,69 @@ def test_top_lists_worst_tensor():
     assert st["top"][0][1] >= st["top"][-1][1], st
 
 
+
+def test_gate_up_agc_matches_split_gate_up():
+    """Объединённый experts.gate_up клипается как старые отдельные gate/up."""
+    torch.manual_seed(0)
+    E, F_, H = 4, 5, 3
+    p_gate = nn.Parameter(torch.randn(E, F_, H))
+    p_up = nn.Parameter(torch.randn(E, F_, H))
+    g_gate = torch.randn(E, F_, H) * 1e-4
+    g_up = torch.randn(E, F_, H) * 1e-4
+    g_gate[1] = torch.randn(F_, H) * 100.0
+    g_up[3] = torch.randn(F_, H) * 50.0
+    p_gate.grad = g_gate.clone()
+    p_up.grad = g_up.clone()
+    ref_gate = p_gate.detach().clone()
+    ref_up = p_up.detach().clone()
+
+    # per-expert режим (agc_per_expert=True)
+    st_old = adaptive_clip_grad_(
+        [("layers.0.moe.experts.gate", p_gate),
+         ("layers.0.moe.experts.up", p_up)],
+        clip_factor=0.01, eps=0.0, expert_dim0=E,
+    )
+    p = nn.Parameter(torch.cat((ref_gate, ref_up), dim=1))
+    p.grad = torch.cat((g_gate, g_up), dim=1).clone()
+    st_new = adaptive_clip_grad_(
+        [("layers.0.moe.experts.gate_up", p)],
+        clip_factor=0.01, eps=0.0, expert_dim0=E,
+    )
+    expected = torch.cat((p_gate.grad, p_up.grad), dim=1)
+    assert torch.allclose(p.grad, expected, rtol=1e-6, atol=1e-7), (
+        "gate_up AGC разошёлся с gate/up",
+        (p.grad - expected).abs().max(),
+    )
+    assert st_new["clipped"] == st_old["clipped"], (st_new, st_old)
+    assert abs(st_new["global_norm"] - st_old["global_norm"]) < 1e-5
+    assert abs(st_new["clipped_norm"] - st_old["clipped_norm"]) < 1e-5
+    assert abs(st_new["max_ratio"] - st_old["max_ratio"]) < 1e-6
+    assert st_new["max_name"] == st_old["max_name"], (st_new, st_old)
+
+    # глобальный режим (agc_per_expert=False): отдельные нормы gate/up целиком
+    p_gate.grad = g_gate.clone()
+    p_up.grad = g_up.clone()
+    st_old2 = adaptive_clip_grad_(
+        [("layers.0.moe.experts.gate", p_gate),
+         ("layers.0.moe.experts.up", p_up)],
+        clip_factor=0.01, eps=0.0,
+    )
+    p2 = nn.Parameter(torch.cat((ref_gate, ref_up), dim=1))
+    p2.grad = torch.cat((g_gate, g_up), dim=1).clone()
+    st_new2 = adaptive_clip_grad_(
+        [("layers.0.moe.experts.gate_up", p2)],
+        clip_factor=0.01, eps=0.0,
+    )
+    expected2 = torch.cat((p_gate.grad, p_up.grad), dim=1)
+    assert torch.allclose(p2.grad, expected2, rtol=1e-6, atol=1e-7), (
+        "gate_up AGC (global) разошёлся",
+        (p2.grad - expected2).abs().max(),
+    )
+    assert st_new2["clipped"] == st_old2["clipped"]
+    assert abs(st_new2["global_norm"] - st_old2["global_norm"]) < 1e-5
+    assert abs(st_new2["max_ratio"] - st_old2["max_ratio"]) < 1e-6
+
+
 def main():
     test_no_clip_when_below_factor()
     test_2d_clip_preserves_direction()
@@ -179,6 +242,7 @@ def main():
     test_backstop_works_with_generator()
     test_clipped_norm_reports_post_clip()
     test_top_lists_worst_tensor()
+    test_gate_up_agc_matches_split_gate_up()
     print("OK: AGC tests passed")
 
 

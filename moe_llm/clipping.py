@@ -53,6 +53,22 @@ def _sum_sq_rows(x: Tensor, rows: int) -> Tensor:
     return out
 
 
+def _sum_sq_gate_up_rows(x: Tensor, rows: int) -> Tensor:
+    """(rows, 2*ffn, hidden) -> (rows, 2): квадраты для gate/up по эксперту.
+
+    gate_up объединяет два бывших параметра; чтобы AGC клипал их раздельно
+    (как до объединения), нормы считаются для половин dim=1 независимо.
+    """
+    v = x.detach().reshape(rows, 2, -1)
+    out = torch.empty((rows, 2), device=v.device, dtype=torch.float32)
+    for i in range(0, rows, _EXPERT_CHUNK):
+        chunk = v[i:i + _EXPERT_CHUNK]
+        for h in range(2):
+            part = _fp32_work(chunk[:, h, :])
+            out[i:i + _EXPERT_CHUNK, h] = part.square_().sum(dim=1)
+    return out
+
+
 @torch.no_grad()
 def adaptive_clip_grad_(named_parameters, clip_factor: float = 0.01,
                         eps: float = 1e-3, expert_dim0: int | None = None,
@@ -100,7 +116,33 @@ def adaptive_clip_grad_(named_parameters, clip_factor: float = 0.01,
             and g.dim() == 3
             and g.shape[0] == expert_dim0
         )
-        if is_expert:
+        is_gate_up = (
+            name.endswith(".experts.gate_up")
+            and g.dim() == 3
+            and g.shape[1] % 2 == 0
+        )
+        if is_expert and is_gate_up:
+            n_exp = g.shape[0]
+            half = g.shape[1] // 2
+            base = name[:-len("gate_up")]
+            pn = _sum_sq_gate_up_rows(p, n_exp).sqrt()
+            gn_sq = _sum_sq_gate_up_rows(g, n_exp)
+            gn = gn_sq.sqrt()
+            gsq = gn_sq.sum()
+            ratio = gn / (pn + eps)
+            scale = (clip_factor * pn / (gn + eps)).clamp(max=1.0)
+            # Раздельные множители для gate и up, как у старых двух параметров.
+            g.mul_(scale.repeat_interleave(half, dim=1).unsqueeze(-1))
+            c = (scale < 1).sum()
+            post_gsq = (gn * scale).square().sum()
+            for h, suffix in ((0, "gate"), (1, "up")):
+                r_h = ratio[:, h]
+                idx_t = r_h.argmax(dim=0)
+                g_max = gn[:, h].gather(
+                    0, idx_t.unsqueeze(0)
+                ).squeeze(0)
+                entries.append((base + suffix, r_h[idx_t], g_max, idx_t))
+        elif is_expert:
             n_exp = g.shape[0]
             pn = _sum_sq_rows(p, n_exp).sqrt()
             # один проход по градиенту: те же суммы по экспертам дают и
@@ -120,6 +162,22 @@ def adaptive_clip_grad_(named_parameters, clip_factor: float = 0.01,
             r_max, idx_t = ratio.max(dim=0)
             g_max = gn.gather(0, idx_t.unsqueeze(0)).squeeze(0)
             entries.append((name, r_max, g_max, idx_t))
+        elif is_gate_up:
+            # agc_per_expert=False: два бывших тензора gate/up целиком.
+            n_exp = g.shape[0]
+            half = g.shape[1] // 2
+            base = name[:-len("gate_up")]
+            pn_sq = _sum_sq_gate_up_rows(p, n_exp).sum(dim=0)
+            gn_sq = _sum_sq_gate_up_rows(g, n_exp).sum(dim=0)
+            pn, gn = pn_sq.sqrt(), gn_sq.sqrt()
+            gsq = gn_sq.sum()
+            ratio = gn / (pn + eps)
+            scale = (clip_factor * pn / (gn + eps)).clamp(max=1.0)
+            g.mul_(scale.repeat_interleave(half).view(1, -1, 1))
+            c = (scale < 1).sum()
+            post_gsq = (gn * scale).square().sum()
+            for h, suffix in ((0, "gate"), (1, "up")):
+                entries.append((base + suffix, ratio[h], gn[h], None))
         else:
             gsq = _sum_sq(g)
             pn = _sum_sq(p).sqrt()
