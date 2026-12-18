@@ -27,6 +27,7 @@ gather-функция копит строки в плотный fp32-буфер,
 from __future__ import annotations
 
 import math
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 from torch import Tensor
@@ -146,6 +147,22 @@ def ngram_ids_ple(input_ids: Tensor, order: int, primes: Tensor,
     return idx
 
 
+class PreparedPLE:
+    """Результат CPU-части PLE для одного микробатча.
+
+    ``idx`` — плоские индексы строк таблицы (для разреженного backward),
+    ``flat`` — уже собранные на CPU строки (``(B*T*heads, head_dim)``).
+    Обычно ``flat`` лежит в pinned-памяти, чтобы H2D шёл ``non_blocking``.
+    """
+
+    __slots__ = ("idx", "flat", "batch_shape")
+
+    def __init__(self, idx: Tensor, flat: Tensor, batch_shape: tuple[int, ...]):
+        self.idx = idx
+        self.flat = flat
+        self.batch_shape = batch_shape
+
+
 class _GatherRows(torch.autograd.Function):
     """index_select с ручным накоплением разреженного градиента.
 
@@ -165,6 +182,32 @@ class _GatherRows(torch.autograd.Function):
         (idx,) = ctx.saved_tensors
         ctx.owner.accumulate(idx, grad_out)
         return None, None, None
+
+
+class _GatherRowsPrepared(torch.autograd.Function):
+    """Готовая CPU-выборка PLE -> устройство входа, с тем же backward.
+
+    Forward не делает hash/gather и D2H: ``flat`` уже посчитан в отдельном
+    CPU-потоке, остаётся только H2D (pin_memory + non_blocking на отдельном
+    CUDA stream). Backward, как и раньше, копит разреженный градиент в
+    ``owner.accumulate``.
+    """
+
+    @staticmethod
+    def forward(ctx, seed: Tensor, owner: "EngramTable", idx: Tensor,
+                flat: Tensor, device) -> Tensor:
+        ctx.owner = owner
+        ctx.save_for_backward(idx)
+        # Держим pinned-источник до backward: H2D на copy-stream не должен
+        # лишиться буфера, пока копирование ещё в полёте.
+        ctx.keepalive = flat
+        return owner._upload_prepared(flat, device)
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor):
+        (idx,) = ctx.saved_tensors
+        ctx.owner.accumulate(idx, grad_out)
+        return None, None, None, None, None
 
 
 class EngramTable:
@@ -228,6 +271,8 @@ class EngramTable:
         self._pending: list[Tensor] = []
         self.opt_steps = 0
         self.attach_step = 0
+        # отдельный CUDA stream для асинхронного H2D готовых PLE-строк
+        self._copy_streams: dict[int, torch.cuda.Stream] = {}
 
     # ---- свойства ----
     @property
@@ -248,11 +293,8 @@ class EngramTable:
         return b
 
     # ---- forward ----
-    def _gather(self, input_ids: Tensor) -> Tensor:
-        """``(B, T)`` -> ``(B*T, heads*head_dim)`` на CPU (bf16, с автографом)."""
-        # хэш считаем на CPU: индексы всё равно едут туда, а int64-арифметика
-        # на 16k токенов дешевле, чем синхронизация ради неё с GPU
-        ids = input_ids.detach().to("cpu", torch.long)
+    def _indices_cpu(self, ids: Tensor) -> Tensor:
+        """CPU ``(B, T)`` long -> плоские индексы строк PLE (CPU, long)."""
         n = ids.shape[0] * ids.shape[1]
         parts = []
         for order in self.orders:
@@ -263,15 +305,99 @@ class EngramTable:
             ).reshape(n, self.heads_per_order))
         # token-major: (n, heads) -> (n*heads,), строки таблицы уже со
         # смещениями голов; flat.view(n, heads*head_dim) даёт конкатенацию
-        idx = torch.cat(parts, dim=1).reshape(-1)
+        return torch.cat(parts, dim=1).reshape(-1)
+
+    def prepare_cpu(self, input_ids_cpu: Tensor,
+                    pin_memory: bool = False) -> PreparedPLE:
+        """Hash + gather PLE на CPU для уже имеющейся CPU-копии токенов.
+
+        Не делает D2H и не трогает GPU; можно вызывать из фонового потока,
+        пока GPU считает текущий микробатч. Вызывающий должен гарантировать,
+        что таблица не обновляется (``step``) до завершения prefetch-чтения.
+        """
+        if input_ids_cpu.device.type != "cpu":
+            raise ValueError(
+                "prepare_cpu ожидает CPU-копию input_ids, получено "
+                f"{input_ids_cpu.device}"
+            )
+        ids = input_ids_cpu.detach()
+        if ids.dtype != torch.long:
+            ids = ids.to(torch.long)
+        idx = self._indices_cpu(ids)
+        if pin_memory:
+            flat = torch.empty(
+                (idx.numel(), self.width),
+                dtype=self.table.dtype,
+                pin_memory=True,
+            )
+            torch.index_select(self.table, 0, idx, out=flat)
+        else:
+            flat = self.table.index_select(0, idx)
+        return PreparedPLE(idx, flat, tuple(ids.shape))
+
+    def _gather(self, input_ids: Tensor) -> Tensor:
+        """``(B, T)`` -> ``(B*T, heads*head_dim)`` на CPU (bf16, с автографом)."""
+        # fallback без prefetch: hash считаем на CPU; в обучении этот путь не
+        # используется — trainer передаёт готовый CPU-результат из потока
+        ids = input_ids.detach().to("cpu", torch.long)
+        n = ids.shape[0] * ids.shape[1]
+        idx = self._indices_cpu(ids)
         flat = _GatherRows.apply(self.seed, self, idx)
         return flat.view(n, self.output_dim)
 
-    def __call__(self, input_ids: Tensor) -> Tensor:
-        """Выход таблицы на устройстве входа: ``(B, T, hidden)``."""
+    def _upload_prepared(self, flat: Tensor, device) -> Tensor:
+        """Поднять готовые CPU-строки PLE на устройство без host-синхронизации.
+
+        Для CUDA + pinned-буфера копия идёт на отдельном потоке (copy stream):
+        она может перекрываться с ещё выполняющимся предыдущим forward/backward,
+        а текущий поток лишь ждёт событие окончания копии перед использованием
+        результата.
+        """
+        device = torch.device(device)
+        if device.type != "cuda":
+            return flat.to(device)
+        if not flat.is_pinned():
+            return flat.to(device, non_blocking=False)
+        key = (torch.cuda.current_device() if device.index is None
+               else int(device.index))
+        dev = torch.device("cuda", key)
+        stream = self._copy_streams.get(key)
+        if stream is None:
+            stream = torch.cuda.Stream(device=dev)
+            self._copy_streams[key] = stream
+        cur = torch.cuda.current_stream(dev)
+        with torch.cuda.stream(stream):
+            out = flat.to(device=dev, non_blocking=True)
+            done = torch.cuda.Event()
+            done.record(stream)
+        # out выделен на copy-stream, но используется на текущем -> сообщаем
+        # аллокатору о втором потоке, иначе блок может быть переиспользован
+        # до завершения работы текущего потока.
+        out.record_stream(cur)
+        cur.wait_event(done)
+        return out
+
+    def __call__(self, input_ids: Tensor,
+                 prepared: PreparedPLE | None = None) -> Tensor:
+        """Выход таблицы на устройстве входа: ``(B, T, hidden)``.
+
+        ``prepared`` — заранее посчитанный (возможно, в фоновом потоке)
+        ``prepare_cpu`` для тех же токенов. Без него — прежний синхронный
+        fallback (inference/eval/утилиты).
+        """
         B, T = input_ids.shape
-        return self._gather(input_ids).view(B, T, self.output_dim).to(
-            input_ids.device)
+        if prepared is None:
+            return self._gather(input_ids).view(B, T, self.output_dim).to(
+                input_ids.device)
+        if tuple(prepared.batch_shape) != (B, T):
+            raise ValueError(
+                f"prepared PLE для формы {prepared.batch_shape}, "
+                f"а input_ids имеет {(B, T)}"
+            )
+        flat = _GatherRowsPrepared.apply(
+            self.seed, self, prepared.idx, prepared.flat, input_ids.device
+        )
+        return flat.view(B, T, self.output_dim)
 
     # ---- backward-накопление ----
     def accumulate(self, idx: Tensor, grad_out: Tensor) -> None:
@@ -418,3 +544,57 @@ class EngramTable:
             self._row_step = sd["row_step"].to(torch.int32).clone()
         self.opt_steps = int(sd.get("opt_steps", 0))
         self.attach_step = int(sd.get("attach_step", 0))
+
+
+class PLEPrefetcher:
+    """Асинхронный CPU-префетч PLE на один поток с очередью из одного слота.
+
+    Типичный цикл обучения:
+        prefetch.submit(x_cpu_0)
+        для каждого микробатча:
+            prepared = prefetch.take()          # результат уже готов
+            prefetch.submit(next_x_cpu)         # пока GPU делает forward/backward
+            out = model(x, labels=y, ple_prepared=prepared)
+        prefetch.close()
+
+    ``take()`` ждёт только если CPU-поток ещё не закончил (например, первый
+    микробатч); на остальных gather полностью скрыт за GPU.
+    """
+
+    def __init__(self, table: "EngramTable", device,
+                 pin_memory: bool | None = None) -> None:
+        self.table = table
+        self.device = torch.device(device)
+        self.pin_memory = (
+            self.device.type == "cuda" if pin_memory is None
+            else bool(pin_memory)
+        )
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="ple-prefetch"
+        )
+        self._future = None
+        self._closed = False
+
+    def submit(self, input_ids_cpu: Tensor) -> None:
+        if self._closed:
+            raise RuntimeError("PLEPrefetcher уже закрыт")
+        if self._future is not None:
+            raise RuntimeError("предыдущий PLE-префетч ещё не забран через take()")
+        ids = input_ids_cpu.detach()
+        self._future = self._executor.submit(
+            self.table.prepare_cpu, ids, self.pin_memory
+        )
+
+    def take(self) -> PreparedPLE:
+        if self._future is None:
+            raise RuntimeError("PLE-префетч не запущен")
+        fut = self._future
+        self._future = None
+        return fut.result()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._future = None
+        self._executor.shutdown(wait=True, cancel_futures=True)

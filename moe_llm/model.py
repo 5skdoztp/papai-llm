@@ -1071,7 +1071,8 @@ class QwenMoE(nn.Module):
         return hidden @ head.weight.t()
 
     def forward(self, input_ids, positions=None, labels=None, use_mtp=True,
-                last_logits_only=False, cache: InferenceCache | None = None):
+                last_logits_only=False, cache: InferenceCache | None = None,
+                ple_prepared=None):
         cfg = self.cfg
         B, T = input_ids.shape
         if cache is not None and cache.batch_size != B:
@@ -1133,9 +1134,17 @@ class QwenMoE(nn.Module):
         # (max_order-1) токенов; _shift_right_ignore_eos сам режет по EOS.
         if self.engram is None:
             ple_emb = None
-        elif cache is None or self.engram.ngram_size <= 1:
+        elif cache is None:
+            # ple_prepared — CPU-результат, заранее собранный в отдельном
+            # потоке из CPU-копии токенов; иначе обычный синхронный путь.
+            ple_emb = self.engram(input_ids, prepared=ple_prepared)
+        elif self.engram.ngram_size <= 1:
+            if ple_prepared is not None:
+                raise ValueError("ple_prepared нельзя передавать вместе с cache")
             ple_emb = self.engram(input_ids)
         else:
+            if ple_prepared is not None:
+                raise ValueError("ple_prepared нельзя передавать вместе с cache")
             ctx_len = self.engram.ngram_size - 1
             if (cache.ple_ctx is None or cache.ple_ctx.shape[0] != B
                     or cache.ple_ctx.device != input_ids.device):

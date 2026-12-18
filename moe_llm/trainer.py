@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from .clipping import adaptive_clip_grad_
 from .config import ModelConfig, TrainConfig
 from .data import MmapDataset
+from .engram import PLEPrefetcher
 from .model import QwenMoE
 from .optimizer import EMA, Int8AdamW
 
@@ -298,6 +299,12 @@ class Trainer:
             MmapDataset(tc.eval_manifest, tc.eval_seq_len)
             if tc.eval_manifest and Path(tc.eval_manifest).exists() else None
         )
+        # PLE: hash+gather на CPU в отдельном потоке, пока GPU считает
+        # предыдущий микробатч. pin_memory включается только для CUDA.
+        self._ple_prefetcher = (
+            PLEPrefetcher(self.model.engram, self.device)
+            if self.model.engram is not None else None
+        )
         self.step = 0
         self.losses_hist: list[float] = []
 
@@ -310,18 +317,28 @@ class Trainer:
             head.layer.forward = _wrap_ckpt(head.layer.forward, checkpoint)
 
     # ---- шаг ----
-    def _batch(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """micro_batch_seqs окон в одном батче: крупнее ядра — меньше оверхеда."""
+    def _batch_cpu(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """micro_batch_seqs окон в одном батче на CPU (ещё до H2D)."""
         mb = max(1, self.tc.micro_batch_seqs)
         xs, ys = [], []
         for _ in range(mb):
             x, y = self.train_ds.random_block(self.rng)
             xs.append(torch.from_numpy(x))
             ys.append(torch.from_numpy(y))
+        return torch.stack(xs), torch.stack(ys)
+
+    def _upload_batch(self, x_cpu: torch.Tensor,
+                      y_cpu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return (
-            torch.stack(xs).to(self.device, non_blocking=True),
-            torch.stack(ys).to(self.device, non_blocking=True),
+            x_cpu.to(self.device, non_blocking=True),
+            y_cpu.to(self.device, non_blocking=True),
         )
+
+    def _batch(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Батч на устройстве + CPU-копия токенов для PLE-префетча."""
+        x_cpu, y_cpu = self._batch_cpu()
+        x, y = self._upload_batch(x_cpu, y_cpu)
+        return x, y, x_cpu
 
     def train_step(self) -> dict:
         tc = self.tc
@@ -336,8 +353,23 @@ class Trainer:
         total_mtp = torch.zeros((), device=self.device, dtype=torch.float32)
         total_drop = torch.zeros((), device=self.device, dtype=torch.float32)
         loads = None
-        for _ in range(ga):
-            x, y = self._batch()
+        prefetch = self._ple_prefetcher
+        x, y, x_cpu = self._batch()
+        if prefetch is not None:
+            prefetch.submit(x_cpu)
+        for i in range(ga):
+            ple_prepared = (
+                prefetch.take() if prefetch is not None else None
+            )
+            # Следующий батч и его PLE-выборку готовим заранее, в фоновом
+            # CPU-потоке: hash+gather следующего микробатча скрывается за
+            # текущими GPU forward/backward. H2D x/y откладываем до конца
+            # итерации, чтобы не вклинивать копию перед forward.
+            next_batch_cpu = None
+            if i + 1 < ga:
+                next_batch_cpu = self._batch_cpu()
+                if prefetch is not None:
+                    prefetch.submit(next_batch_cpu[0])
             with torch.autocast(self.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
                 # _saved_activations_on_cpu переносит сохранённые для backward
                 # входы checkpoint-сегментов в CPU RAM (неблокирующе). Внутри
@@ -345,9 +377,11 @@ class Trainer:
                 # остаются только границы слоёв (~0.6 ГиБ на seq 16384).
                 if tc.offload_activations and tc.gradient_checkpointing:
                     with _saved_activations_on_cpu(pin_memory=True):
-                        out = self.model(x, labels=y)
+                        out = self.model(x, labels=y,
+                                         ple_prepared=ple_prepared)
                 else:
-                    out = self.model(x, labels=y)
+                    out = self.model(x, labels=y,
+                                     ple_prepared=ple_prepared)
             loss = out["loss"]
             # компоненты для диагностики спайков: чистый CE, вклад aux
             # (out["loss"] = CE + coef*mean(aux_losses)) и вклад MTP
@@ -371,6 +405,8 @@ class Trainer:
             # усредняем загрузку экспертов по шагам накопления (по каждому слою)
             step_loads = torch.stack(out["aux"]["loads"]).detach()  # (L, E)
             loads = step_loads if loads is None else loads + step_loads
+            if next_batch_cpu is not None:
+                x, y = self._upload_batch(*next_batch_cpu)
         loads = loads / ga
         # один D2H-перенос всех скалярных статистик шага
         loss_stat, ce_stat, aux_stat, mtp_stat, drop_stat = torch.stack((
@@ -546,6 +582,9 @@ class Trainer:
                 break
 
     def close(self):
+        if getattr(self, "_ple_prefetcher", None) is not None:
+            self._ple_prefetcher.close()
+            self._ple_prefetcher = None
         del self.train_ds
         if self.eval_ds:
             del self.eval_ds
