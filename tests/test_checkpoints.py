@@ -57,9 +57,16 @@ def main():
         p1 = save_ckpt(model, opt, ema, tc, 1, rng, [1.0])
         p2 = save_ckpt(model, opt, ema, tc, 2, rng, [1.0, 0.9])
         assert (p1 / "model.pt").is_file() and (p2 / "model.pt").is_file()
+        assert (p1 / "weights.pt").is_file() and (p2 / "weights.pt").is_file()
+        ws = torch.load(p2 / "weights.pt", map_location="cpu",
+                        weights_only=True)
+        assert set(ws) == {"step", "model", "has_ema"}, ws.keys()
+        assert ws["step"] == 2 and ws["has_ema"] is True
+        # сайдкар не должен тащить оптимизатор и EMA
+        assert "optimizer" not in ws and "ema" not in ws
         assert not list(td.glob("step-*/*.tmp")), "остались .tmp после save"
         assert latest_ckpt(td) == str(p2 / "model.pt")
-        print("OK: атомарное сохранение (без .tmp)")
+        print("OK: атомарное сохранение (без .tmp, weights.pt sidecar)")
 
         # численная ротация: шаг 10 не должен удаляться раньше шага 2
         save_ckpt(model, opt, ema, tc, 10, rng, [])

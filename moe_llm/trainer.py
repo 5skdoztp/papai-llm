@@ -75,12 +75,25 @@ def save_ckpt(model: QwenMoE, opt: Int8AdamW, ema: EMA | None, tc: TrainConfig,
     d = Path(tc.output_dir) / f"step-{step}"
     d.mkdir(parents=True, exist_ok=True)
     # атомарная запись: при kill во время save не должно остаться битого
-    # model.pt — сначала .tmp, затем os.replace
+    # model.pt — сначала .tmp, затем os.replace.
+    # model_state снимаем один раз в CPU RAM: он же идёт в weights.pt —
+    # лёгкий сайдкар только с весами для load_model/инференса (без
+    # оптимизатора и EMA, чтобы не читать лишние ~7-10 ГБ).
+    model_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+    weights_tmp = d / "weights.pt.tmp"
+    torch.save(
+        {
+            "step": step,
+            "model": model_state,
+            "has_ema": ema is not None,
+        },
+        weights_tmp,
+    )
     tmp = d / "model.pt.tmp"
     torch.save(
         {
             "step": step,
-            "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+            "model": model_state,
             "optimizer": opt.state_dict(),
             "ema": ema.state_dict() if ema else None,
             "rng_python": rng.getstate(),
@@ -109,6 +122,7 @@ def save_ckpt(model: QwenMoE, opt: Int8AdamW, ema: EMA | None, tc: TrainConfig,
     os.replace(cfg_tmp, d / "config.json")
     if model.engram is not None:
         os.replace(d / "engram.pt.tmp", d / "engram.pt")
+    os.replace(weights_tmp, d / "weights.pt")
     os.replace(tmp, d / "model.pt")
     # ротация. Правила:
     #  * сортируем ЧИСЛЕННО (лексикографический порядок ломается на шагах

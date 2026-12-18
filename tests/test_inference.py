@@ -196,7 +196,40 @@ def main():
         torch.save({"step": 42, "model": old, "ema": None}, td / "old.pt")
         m_old, _, _ = load_model(td / "old.pt", device="cpu", dtype="float32")
         assert torch.isfinite(m_old(ids, use_mtp=False)["logits"]).all()
-    print("OK: load_model (raw + EMA, config.json, проверка ключей)")
+
+        # weights.pt-сайдкар: обычный инференс читает только его (model.pt
+        # намеренно повреждён) и не трогает optimizer/EMA.
+        sd = td / "sidecar"
+        sd.mkdir()
+        (sd / "config.json").write_text(
+            json.dumps({"model": asdict(cfg)}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        torch.save({"step": 77, "model": raw, "has_ema": True},
+                   sd / "weights.pt")
+        (sd / "model.pt").write_bytes(b"not a torch checkpoint")
+        m_s, _, meta_s = load_model(sd, device="cpu", dtype="float32")
+        assert meta_s["source"].endswith("weights.pt"), meta_s
+        assert meta_s["step"] == 77 and meta_s["has_ema"] is True
+        assert torch.equal(m_s.embed_tokens.weight.cpu(),
+                           raw["embed_tokens.weight"].float())
+
+        # EMA есть только в полном model.pt: use_ema=True идёт мимо сайдкара
+        torch.save({
+            "step": 77, "model": raw,
+            "optimizer": {"dummy": torch.zeros(1)},
+            "ema": ema,
+        }, sd / "model.pt")
+        m_se, _, meta_se = load_model(sd, device="cpu", dtype="float32",
+                                      use_ema=True)
+        assert meta_se["source"].endswith("model.pt"), meta_se
+        assert meta_se["ema"] is True
+        assert torch.allclose(
+            m_se.embed_tokens.weight.cpu(),
+            raw["embed_tokens.weight"].float() * 0.5,
+            rtol=1e-2, atol=1e-3,
+        )
+    print("OK: load_model (raw + EMA, sidecar, fallback, проверка ключей)")
 
     print("ALL OK: инференс")
 

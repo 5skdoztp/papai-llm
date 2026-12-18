@@ -26,6 +26,87 @@ from .engram import EngramTable, ple_head_vocab_sizes
 from .gated_delta import chunk_gated_delta
 
 
+class InferenceCache:
+    """Состояние инкрементального форварда (KV + DeltaNet + PLE-свёртки).
+
+    Кэш рассчитан на генерацию/инференс (batch-строки обрабатываются
+    независимо). ``capacity`` — максимальная длина окна (обычно max_context):
+    KV-буферы преаллоцируются, чтобы не перевыделять и не копировать весь
+    префикс на каждый токен. При ``mask_documents=True`` KV хранит только
+    текущий документ каждого элемента батча; на границе документа он
+    перезаписывается с нуля.
+    """
+
+    def __init__(self, cfg: ModelConfig, capacity: int,
+                 batch_size: int = 1):
+        self.cfg = cfg
+        self.capacity = max(1, int(capacity))
+        self.batch_size = int(batch_size)
+        self.window_length = 0      # токенов в текущем окне (позиции 0..L-1)
+        self.has_tokens = False
+        # doc_id последнего обработанного токена и число EOS до него;
+        # храним Python-списками (B) — это нужно только для границ документов.
+        self.last_doc_id = [0] * self.batch_size
+        self.eos_counts = [0] * self.batch_size
+        self.step_continues = [False] * self.batch_size
+        self.ple_ctx: Tensor | None = None
+        # по одному слоту на слой модели (индексация layer_id)
+        self.kv: list[dict | None] = [None] * cfg.num_hidden_layers
+        self.delta: list[dict | None] = [None] * cfg.num_hidden_layers
+        self.ple_conv: list[dict | None] = [None] * cfg.num_hidden_layers
+
+    def _ensure_kv_slot(self, layer_id: int, batch: int, nkv: int, hd: int,
+                        device: torch.device, dtype: torch.dtype,
+                        need_len: int) -> dict:
+        slot = self.kv[layer_id]
+        need_cap = max(need_len, self.capacity)
+        ok = (
+            slot is not None
+            and slot["k"].shape[0] == batch
+            and slot["k"].shape[1] == nkv
+            and slot["k"].shape[3] == hd
+            and slot["k"].dtype == dtype
+            and slot["k"].device == device
+            and slot["k"].shape[2] >= need_cap
+        )
+        if ok:
+            return slot
+        old = slot
+        old_cap = 0 if old is None else old["k"].shape[2]
+        new_cap = max(need_cap, old_cap * 2 if old_cap else need_cap)
+        k_buf = torch.empty(batch, nkv, new_cap, hd,
+                            device=device, dtype=dtype)
+        v_buf = torch.empty(batch, nkv, new_cap, hd,
+                            device=device, dtype=dtype)
+        lengths = [0] * batch
+        if (old is not None and old["k"].shape[0] == batch
+                and old["k"].shape[1] == nkv
+                and old["k"].shape[3] == hd
+                and old["k"].dtype == dtype
+                and old["k"].device == device):
+            lengths = list(old["lengths"])
+            for b in range(batch):
+                n = min(lengths[b], new_cap)
+                if n > 0:
+                    k_buf[b, :, :n] = old["k"][b, :, :n]
+                    v_buf[b, :, :n] = old["v"][b, :, :n]
+                lengths[b] = n
+        slot = {"k": k_buf, "v": v_buf, "lengths": lengths}
+        self.kv[layer_id] = slot
+        return slot
+
+
+def _cached_conv_doc_ids(doc_ids: Tensor, cache: InferenceCache,
+                         batch: int, pad: int) -> Tensor:
+    """doc_id для префикса истории свёртки (длина pad) + doc_ids чанка."""
+    if cache.has_tokens:
+        hist = torch.tensor(cache.last_doc_id, device=doc_ids.device,
+                            dtype=doc_ids.dtype).unsqueeze(1)
+    else:
+        hist = doc_ids[:, :1]
+    return torch.cat((hist.expand(batch, pad), doc_ids), dim=1)
+
+
 def _is_engram_param(name: str) -> bool:
     """Параметры PLE: их тренирует engram_opt, а не основной Adam.
 
@@ -196,7 +277,8 @@ class GatedAttention(nn.Module):
         self.attn_scale = cfg.attention_scaling * self.hd ** -0.5
 
     def forward(self, x: Tensor, positions: Tensor, doc_ctx=None,
-                position_limit: int | None = None) -> Tensor:
+                position_limit: int | None = None, cache=None,
+                layer_id: int | None = None) -> Tensor:
         B, T, _ = x.shape
         gate = 2 if self.cfg.use_attention_output_gate else 1
         qkv = self.q_proj(x)
@@ -213,31 +295,98 @@ class GatedAttention(nn.Module):
         q = apply_rope(q, cos, sin)
         k = apply_rope(k, cos, sin)
 
-        if self.repeats > 1:
-            k = k.repeat_interleave(self.repeats, dim=1)
-            v = v.repeat_interleave(self.repeats, dim=1)
+        if cache is None:
+            if self.repeats > 1:
+                k = k.repeat_interleave(self.repeats, dim=1)
+                v = v.repeat_interleave(self.repeats, dim=1)
 
-        if doc_ctx is None:
-            o = F.scaled_dot_product_attention(
-                q, k, v, is_causal=True, scale=self.attn_scale)
+            if doc_ctx is None:
+                o = F.scaled_dot_product_attention(
+                    q, k, v, is_causal=True, scale=self.attn_scale)
+            else:
+                # Внимание по каждому документу отдельно: упакованное окно
+                # содержит несколько документов через </s>, и без границ
+                # softmax размазывался бы на чужие документы (а при коротких
+                # документах — большей частью на них). Нарезка на отрезки
+                # документов также убирает лишние вычисления по квадрату окна.
+                segments = doc_ctx[1]
+                rows = []
+                for b, segs in enumerate(segments):
+                    rows.append(torch.cat([
+                        F.scaled_dot_product_attention(
+                            q[b:b + 1, :, s:e], k[b:b + 1, :, s:e],
+                            v[b:b + 1, :, s:e],
+                            is_causal=True, scale=self.attn_scale,
+                        )
+                        for (s, e) in segs
+                    ], dim=2))
+                o = rows[0] if B == 1 else torch.cat(rows, dim=0)
         else:
-            # Внимание по каждому документу отдельно: упакованное окно
-            # содержит несколько документов через </s>, и без границ
-            # softmax размазывался бы на чужие документы (а при коротких
-            # документах — большей частью на них). Нарезка на отрезки
-            # документов также убирает лишние вычисления по квадрату окна.
-            segments = doc_ctx[1]
-            rows = []
-            for b, segs in enumerate(segments):
-                rows.append(torch.cat([
-                    F.scaled_dot_product_attention(
-                        q[b:b + 1, :, s:e], k[b:b + 1, :, s:e],
-                        v[b:b + 1, :, s:e],
-                        is_causal=True, scale=self.attn_scale,
-                    )
-                    for (s, e) in segs
-                ], dim=2))
-            o = rows[0] if B == 1 else torch.cat(rows, dim=0)
+            if layer_id is None:
+                raise ValueError("layer_id обязателен при cache")
+            # Преаллоцированные KV-буферы: дописываем только новые K/V
+            # (без пересборки/копирования всего префикса). При повторном
+            # документе внутри чанка слот с offset=0 перезаписывается, поэтому
+            # в кэше остаётся только текущий документ.
+            old = cache.kv[layer_id]
+            prev_lens = (
+                old["lengths"] if old is not None
+                and old["k"].shape[0] == B
+                and old["k"].shape[1] == self.nkv
+                else [0] * B
+            )
+            slot = cache._ensure_kv_slot(
+                layer_id, B, self.nkv, self.hd, x.device, k.dtype,
+                max(prev_lens) + T,
+            )
+            segments = doc_ctx[1] if doc_ctx is not None else [[(0, T)]] * B
+            enable_gqa = self.repeats > 1
+            o_rows: list[Tensor] = []
+            for b in range(B):
+                rows_b: list[Tensor] = []
+                cur_len = 0
+                for si, (s, e) in enumerate(segments[b]):
+                    L = e - s
+                    if si == 0 and cache.step_continues[b]:
+                        hist_len = slot["lengths"][b]
+                        end = hist_len + L
+                        slot["k"][b, :, hist_len:end, :] = k[b, :, s:e, :].detach()
+                        slot["v"][b, :, hist_len:end, :] = v[b, :, s:e, :].detach()
+                    else:
+                        hist_len = 0
+                        end = L
+                        slot["k"][b, :, :L, :] = k[b, :, s:e, :].detach()
+                        slot["v"][b, :, :L, :] = v[b, :, s:e, :].detach()
+                    cur_len = end
+                    q_seg = q[b:b + 1, :, s:e, :]
+                    k_all = slot["k"][b:b + 1, :, :end, :]
+                    v_all = slot["v"][b:b + 1, :, :end, :]
+                    if L == 1:
+                        # Единственный query в конце окна видит все ключи.
+                        o_seg = F.scaled_dot_product_attention(
+                            q_seg, k_all, v_all, is_causal=False,
+                            scale=self.attn_scale, enable_gqa=enable_gqa,
+                        )
+                    elif hist_len == 0:
+                        o_seg = F.scaled_dot_product_attention(
+                            q_seg, k_all, v_all, is_causal=True,
+                            scale=self.attn_scale, enable_gqa=enable_gqa,
+                        )
+                    else:
+                        qpos = torch.arange(hist_len, hist_len + L,
+                                            device=x.device)
+                        kpos = torch.arange(end, device=x.device)
+                        mask = kpos.unsqueeze(0) <= qpos.unsqueeze(1)
+                        o_seg = F.scaled_dot_product_attention(
+                            q_seg, k_all, v_all, attn_mask=mask,
+                            scale=self.attn_scale, enable_gqa=enable_gqa,
+                        )
+                    rows_b.append(o_seg)
+                o_rows.append(rows_b[0] if len(rows_b) == 1
+                              else torch.cat(rows_b, dim=2))
+                slot["lengths"][b] = cur_len
+            o = o_rows[0] if B == 1 else torch.cat(o_rows, dim=0)
+
         o = o.transpose(1, 2).reshape(B, T, self.q_dim)
         if gate_g is not None:
             o = o * torch.sigmoid(gate_g.transpose(1, 2).reshape(B, T, self.q_dim))
@@ -268,7 +417,8 @@ class GatedDeltaNet(nn.Module):
         self.g_norm = RMSNorm(self.vd, cfg.rms_norm_eps)  # общая норма по v-головам
         self.o_proj = nn.Linear(v, cfg.hidden_size, bias=False)
 
-    def forward(self, x: Tensor, doc_ctx=None) -> Tensor:
+    def forward(self, x: Tensor, doc_ctx=None, cache=None,
+                layer_id: int | None = None) -> Tensor:
         B, T, _ = x.shape
         proj = self.in_proj(x)
         q, k, v, z = (
@@ -278,13 +428,55 @@ class GatedDeltaNet(nn.Module):
             proj[..., 2 * self.q_dim + self.v_dim :],
         )
         # depthwise causal conv1d по q,k,v (без смешивания документов)
-        seq = torch.cat((q, k, v), dim=-1).transpose(1, 2)  # (B, C, T)
-        if doc_ctx is None:
-            seq = F.pad(seq, (self.cfg.linear_conv_kernel - 1, 0))
-            seq = F.silu(self.conv(seq))
+        raw_seq = torch.cat((q, k, v), dim=-1).transpose(1, 2)  # (B, C, T)
+        if cache is None:
+            if doc_ctx is None:
+                seq = F.pad(raw_seq, (self.cfg.linear_conv_kernel - 1, 0))
+                seq = F.silu(self.conv(seq))
+            else:
+                seq = F.silu(doc_conv1d(raw_seq, self.conv.weight, doc_ctx[0],
+                                        dilation=1, segments=doc_ctx[1]))
         else:
-            seq = F.silu(doc_conv1d(seq, self.conv.weight, doc_ctx[0],
-                                    dilation=1, segments=doc_ctx[1]))
+            if layer_id is None:
+                raise ValueError("layer_id обязателен при cache")
+            slot = cache.delta[layer_id]
+            if slot is None:
+                slot = {"state": None, "conv_hist": None}
+                cache.delta[layer_id] = slot
+            pad = self.cfg.linear_conv_kernel - 1
+            if pad == 0:
+                if doc_ctx is None:
+                    seq = F.silu(self.conv(raw_seq))
+                else:
+                    seq = F.silu(doc_conv1d(
+                        raw_seq, self.conv.weight, doc_ctx[0],
+                        dilation=1, segments=doc_ctx[1]))
+            else:
+                hist = slot["conv_hist"]
+                if (hist is None or hist.shape[0] != B
+                        or hist.shape[1] != raw_seq.shape[1]
+                        or hist.device != raw_seq.device
+                        or hist.dtype != raw_seq.dtype):
+                    hist = torch.zeros(B, raw_seq.shape[1], pad,
+                                       device=raw_seq.device, dtype=raw_seq.dtype)
+                combined = torch.cat((hist, raw_seq), dim=2)
+                if doc_ctx is None:
+                    conv_out = F.conv1d(combined, self.conv.weight, None,
+                                        groups=raw_seq.shape[1])
+                    new_hist = combined[:, :, -pad:].detach()
+                else:
+                    doc_ids = doc_ctx[0]
+                    cdoc = _cached_conv_doc_ids(doc_ids, cache, B, pad)
+                    conv_out = doc_conv1d(combined, self.conv.weight, cdoc,
+                                          dilation=1)[:, :, pad:]
+                    last_doc = doc_ids[:, -1:]
+                    mask = (cdoc == last_doc).to(combined.dtype)
+                    new_hist = (
+                        combined[:, :, -pad:]
+                        * mask[:, -pad:].unsqueeze(1)
+                    ).detach()
+                seq = F.silu(conv_out)
+                slot["conv_hist"] = new_hist
         seq = seq.transpose(1, 2)
         q, k, v = seq.split((self.q_dim, self.q_dim, self.v_dim), dim=-1)
 
@@ -311,12 +503,29 @@ class GatedDeltaNet(nn.Module):
             doc_ids = doc_ctx[0]
             starts = torch.ones_like(doc_ids, dtype=torch.bool)
             starts[:, 1:] = doc_ids[:, 1:] != doc_ids[:, :-1]
+            if cache is not None:
+                # t=0 нового чанка продолжает документ, если предыдущий
+                # токен не был EOS (иначе это начало нового документа).
+                cont = torch.tensor(cache.step_continues, device=doc_ids.device,
+                                    dtype=torch.bool)
+                starts[:, 0] = ~cont
             alpha_log = torch.where(
                 starts.unsqueeze(1), torch.full_like(alpha_log, -60.0),
                 alpha_log,
             )
-        o = chunk_gated_delta(q, k, v, alpha_log, beta,
-                              chunk=self.cfg.linear_chunk_size)
+        if cache is None:
+            o = chunk_gated_delta(q, k, v, alpha_log, beta,
+                                  chunk=self.cfg.linear_chunk_size)
+        else:
+            o, final_state = chunk_gated_delta(
+                q, k, v, alpha_log, beta,
+                chunk=self.cfg.linear_chunk_size,
+                initial_state=slot["state"],
+                output_final_state=True,
+            )
+            slot["state"] = (
+                None if final_state is None else final_state.detach()
+            )
         o = o.transpose(1, 2).reshape(B, T, self.nv, self.vd)
         o = self.g_norm(o) * torch.sigmoid(z.reshape(B, T, self.nv, self.vd))
         return self.o_proj(o.reshape(B, T, self.v_dim))
@@ -519,21 +728,14 @@ class MoEBlock(nn.Module):
             maxc = max(1, int(cfg.moe_capacity_factor * n * k / cfg.num_experts))
             cap = maxc
         else:
-            maxc = int(counts.max().item())
-            if maxc == 0:
-                out = torch.zeros_like(x2d)
-                return out.view(B, T, H), {
-                    "load": load, "dropped": load.new_zeros(()),
-                    "aux_loss": aux_loss,
-                }
-            cap = maxc
-            if not self.training and maxc > 1:
-                # dropless-инференс, но с защитой от OOM: при коллапсе роутера
-                # maxc может дойти до n*k, и паддинг (E*maxc, H) выест VRAM.
-                # Ограничиваем буфер ~512 МиБ; в норме maxc сильно ниже предела,
-                # поэтому дропа нет и ответ не зависит от длины контекста.
-                budget = 512 * 2**20
-                cap = min(maxc, max(1, budget // (cfg.num_experts * H * x.element_size())))
+            # dropless-инференс, но с защитой от OOM: при коллапсе роутера
+            # maxc может дойти до n*k, и паддинг (E*maxc, H) выест VRAM.
+            # Ограничиваем буфер ~512 МиБ; в норме maxc сильно ниже предела,
+            # поэтому дропа нет и ответ не зависит от длины контекста.
+            # Верхнюю границу берём из бюджета памяти, а не counts.max().item():
+            # в eval/инференсе каждый слой иначе делал бы синхронизацию с GPU.
+            budget = 512 * 2**20
+            cap = max(1, budget // (cfg.num_experts * H * x.element_size()))
 
         starts0 = counts.cumsum(0) - counts
         pos0 = torch.arange(flat_ids.numel(), device=x.device) - starts0.repeat_interleave(counts)
@@ -606,7 +808,8 @@ class PLELayer(nn.Module):
         self._contrib_in: Tensor | None = None
         self._contrib_n = 0
 
-    def forward(self, x: Tensor, emb: Tensor, doc_ctx=None) -> Tensor:
+    def forward(self, x: Tensor, emb: Tensor, doc_ctx=None, cache=None,
+                layer_id: int | None = None) -> Tensor:
         emb = emb.to(x.dtype)
         key = self.norm_key(self.key_proj(emb))
         query = self.norm_query(x)
@@ -621,18 +824,71 @@ class PLELayer(nn.Module):
         # causal depthwise conv (dilation = размер n-граммы) с silu;
         # на границах документов "прошлое" обнуляется
         conv_in = self.norm_conv(gated).transpose(1, 2)
-        if doc_ctx is None:
-            pad = (self.conv_kernel - 1) * self.conv_dilation
-            conv_in = F.pad(conv_in, (pad, 0))
-            conv_out = F.conv1d(
-                conv_in, self.conv1d.weight, None,
-                dilation=self.conv_dilation, groups=self.hidden_size,
-            )
+        if cache is None:
+            if doc_ctx is None:
+                pad = (self.conv_kernel - 1) * self.conv_dilation
+                conv_in = F.pad(conv_in, (pad, 0))
+                conv_out = F.conv1d(
+                    conv_in, self.conv1d.weight, None,
+                    dilation=self.conv_dilation, groups=self.hidden_size,
+                )
+            else:
+                conv_out = doc_conv1d(conv_in, self.conv1d.weight, doc_ctx[0],
+                                      dilation=self.conv_dilation,
+                                      segments=doc_ctx[1])
+            conv_out = F.silu(conv_out[:, :, :x.shape[1]]).transpose(1, 2)
         else:
-            conv_out = doc_conv1d(conv_in, self.conv1d.weight, doc_ctx[0],
-                                  dilation=self.conv_dilation,
-                                  segments=doc_ctx[1])
-        conv_out = F.silu(conv_out[:, :, :x.shape[1]]).transpose(1, 2)
+            if layer_id is None:
+                raise ValueError("layer_id обязателен при cache")
+            B = x.shape[0]
+            slot = cache.ple_conv[layer_id]
+            if slot is None:
+                slot = {"hist": None}
+                cache.ple_conv[layer_id] = slot
+            pad = (self.conv_kernel - 1) * self.conv_dilation
+            if pad == 0:
+                if doc_ctx is None:
+                    conv_out = F.conv1d(
+                        conv_in, self.conv1d.weight, None,
+                        dilation=self.conv_dilation, groups=self.hidden_size,
+                    )
+                else:
+                    conv_out = doc_conv1d(
+                        conv_in, self.conv1d.weight, doc_ctx[0],
+                        dilation=self.conv_dilation, segments=doc_ctx[1])
+                h = F.silu(conv_out).transpose(1, 2)
+            else:
+                hist = slot["hist"]
+                if (hist is None or hist.shape[0] != B
+                        or hist.shape[1] != self.hidden_size
+                        or hist.device != conv_in.device
+                        or hist.dtype != conv_in.dtype):
+                    hist = torch.zeros(B, self.hidden_size, pad,
+                                       device=conv_in.device,
+                                       dtype=conv_in.dtype)
+                combined = torch.cat((hist, conv_in), dim=2)
+                if doc_ctx is None:
+                    conv_out = F.conv1d(
+                        combined, self.conv1d.weight, None,
+                        dilation=self.conv_dilation, groups=self.hidden_size,
+                    )
+                    new_hist = combined[:, :, -pad:].detach()
+                else:
+                    doc_ids = doc_ctx[0]
+                    cdoc = _cached_conv_doc_ids(doc_ids, cache, B, pad)
+                    conv_out = doc_conv1d(
+                        combined, self.conv1d.weight, cdoc,
+                        dilation=self.conv_dilation,
+                    )[:, :, pad:]
+                    last_doc = doc_ids[:, -1:]
+                    mask = (cdoc == last_doc).to(combined.dtype)
+                    new_hist = (
+                        combined[:, :, -pad:]
+                        * mask[:, -pad:].unsqueeze(1)
+                    ).detach()
+                slot["hist"] = new_hist
+                h = F.silu(conv_out).transpose(1, 2)
+            conv_out = h
         out = gated + conv_out
         self._record_contribution(x, out)
         return out.to(x.dtype)
@@ -706,12 +962,16 @@ class DecoderLayer(nn.Module):
             if cfg.use_engram and layer_id == cfg.engram_ple_layer else None
         )
 
-    def forward(self, x, positions, doc_ctx=None, position_limit=None):
+    def forward(self, x, positions, doc_ctx=None, position_limit=None,
+                cache=None):
         # PLE добавляет QwenMoE.forward до вызова блока (у него свой вход —
         # n-граммная таблица), сам блок — обычные attention + MoE.
         h = self.input_norm(x)
-        h = (self.attn(h, positions, doc_ctx, position_limit)
-             if not self.is_linear else self.attn(h, doc_ctx))
+        if not self.is_linear:
+            h = self.attn(h, positions, doc_ctx, position_limit,
+                          cache=cache, layer_id=self.layer_id)
+        else:
+            h = self.attn(h, doc_ctx, cache=cache, layer_id=self.layer_id)
         x = x + h
         h, aux = self.moe(self.post_attn_norm(x))
         return x + h, aux
@@ -828,32 +1088,93 @@ class QwenMoE(nn.Module):
                 m.router_bias = m.router_bias.float()
 
     # ---------- выходы ----------
+    def new_cache(self, capacity: int | None = None, batch_size: int = 1,
+                  device=None) -> InferenceCache:
+        """Новый кэш для инкрементального форварда (device — для совместимости;
+        буферы создаются лениво на устройстве/типе входов слоёв)."""
+        cap = self.cfg.max_position_embeddings if capacity is None else int(capacity)
+        return InferenceCache(self.cfg, cap, batch_size=batch_size)
+
     def lm_logits(self, hidden: Tensor) -> Tensor:
         head = self.embed_tokens if self.cfg.tie_word_embeddings else self.lm_head
         return hidden @ head.weight.t()
 
     def forward(self, input_ids, positions=None, labels=None, use_mtp=True,
-                last_logits_only=False):
+                last_logits_only=False, cache: InferenceCache | None = None):
         cfg = self.cfg
         B, T = input_ids.shape
-        # Позиции по умолчанию — 0..T-1: верхняя граница известна без
-        # синхронизирующего positions.max() в каждом полном attention-слое.
-        position_limit = None if positions is not None else T
-        if positions is None:
-            positions = torch.arange(T, device=input_ids.device).expand(B, -1)
+        if cache is not None and cache.batch_size != B:
+            raise ValueError(
+                f"cache рассчитан на batch {cache.batch_size}, получено {B}"
+            )
+        # Позиции по умолчанию — 0..T-1 (или window_length..+T-1 при
+        # продолжении кэша): верхняя граница известна без синхронизирующего
+        # positions.max() в каждом полном attention-слое.
+        if cache is None:
+            position_limit = None if positions is not None else T
+            if positions is None:
+                positions = torch.arange(T, device=input_ids.device).expand(B, -1)
+        else:
+            base = cache.window_length
+            if positions is None:
+                positions = torch.arange(
+                    base, base + T, device=input_ids.device).expand(B, -1)
+                position_limit = base + T
+            else:
+                position_limit = None
         # Границы документов внутри упакованного окна: </s> завершает
         # документ, следующий токен открывает новый. doc_ctx — общий для всех
         # слоёв (внимание/DeltaNet/свёртки PLE не смешивают документы).
         doc_ctx = None
+        cache_meta = None
         if cfg.mask_documents:
             is_eos = input_ids == cfg.eos_token_id
             is_eos_l = is_eos.to(torch.long)
-            doc_ids = torch.cumsum(is_eos_l, dim=1) - is_eos_l
+            if cache is None:
+                doc_ids = torch.cumsum(is_eos_l, dim=1) - is_eos_l
+            else:
+                # Продолжаем doc_id с прошлого чанка: doc_id токена — число
+                # EOS строго до него в текущем окне.
+                offs = torch.tensor(
+                    cache.eos_counts, device=input_ids.device, dtype=torch.long
+                ).unsqueeze(1)
+                doc_ids = offs + torch.cumsum(is_eos_l, dim=1) - is_eos_l
+                meta = torch.stack(
+                    (doc_ids[:, 0], doc_ids[:, -1], is_eos_l.sum(dim=1)), dim=1
+                ).tolist()
+                cache.step_continues = [
+                    bool(cache.has_tokens
+                         and cache.last_doc_id[b] == int(meta[b][0]))
+                    for b in range(B)
+                ]
+                cache_meta = (
+                    [int(row[1]) for row in meta],
+                    [int(row[2]) for row in meta],
+                )
             segments = doc_segments_from_ids(doc_ids)
             doc_ctx = (doc_ids, segments)
+        elif cache is not None:
+            # Без маски документов границ нет — префикс всегда продолжается.
+            cache.step_continues = [cache.has_tokens] * B
         x = self.embed_tokens(input_ids)
-        # выход PLE-таблицы: (B, T, hidden), уже на устройстве входа
-        ple_emb = self.engram(input_ids) if self.engram is not None else None
+        # выход PLE-таблицы: (B, T, hidden), уже на устройстве входа.
+        # При кэше n-граммы на стыке чанков считаем по контексту последних
+        # (max_order-1) токенов; _shift_right_ignore_eos сам режет по EOS.
+        if self.engram is None:
+            ple_emb = None
+        elif cache is None or self.engram.ngram_size <= 1:
+            ple_emb = self.engram(input_ids)
+        else:
+            ctx_len = self.engram.ngram_size - 1
+            if (cache.ple_ctx is None or cache.ple_ctx.shape[0] != B
+                    or cache.ple_ctx.device != input_ids.device):
+                cache.ple_ctx = torch.full(
+                    (B, ctx_len), self.engram.eos_id,
+                    dtype=torch.long, device=input_ids.device,
+                )
+            ext = torch.cat((cache.ple_ctx, input_ids), dim=1)
+            ple_emb = self.engram(ext)[:, -T:]
+            cache.ple_ctx = ext[:, -ctx_len:].detach()
         losses: dict[str, Tensor] = {}
         loads: list[Tensor] = []
         drops: list[Tensor] = []
@@ -867,9 +1188,10 @@ class QwenMoE(nn.Module):
                     ple_delta = checkpoint(layer.ple, x, ple_emb, doc_ctx,
                                            use_reentrant=False)
                 else:
-                    ple_delta = layer.ple(x, ple_emb, doc_ctx)
+                    ple_delta = layer.ple(x, ple_emb, doc_ctx,
+                                          cache=cache, layer_id=i)
                 x = x + ple_delta
-            x, aux = layer(x, positions, doc_ctx, position_limit)
+            x, aux = layer(x, positions, doc_ctx, position_limit, cache=cache)
             loads.append(aux["load"])
             drops.append(aux["dropped"])
             aux_losses.append(aux["aux_loss"])
@@ -917,6 +1239,15 @@ class QwenMoE(nn.Module):
             loss = loss + cfg.router_aux_loss_coef * torch.stack(aux_losses).mean()
             out["loss"] = loss
         out["mtp_losses"] = losses
+        if cache is not None:
+            if cache_meta is not None:
+                last_docs, n_eos = cache_meta
+                cache.last_doc_id = last_docs
+                cache.eos_counts = [
+                    cache.eos_counts[b] + n_eos[b] for b in range(B)
+                ]
+            cache.window_length += T
+            cache.has_tokens = True
         return out
 
     # ---------- сервис ----------

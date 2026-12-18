@@ -87,6 +87,28 @@ def main():
         except ImportError:
             print("SKIP fla (не установлен)")
 
+    # initial_state/output_final_state: продолжение с состояния == полный проход
+    args = ref_inputs(2, 3, 29, 16, 24, seed=123)
+    o_full, st_full = chunk_gated_delta_torch(*args, chunk=8,
+                                              output_final_state=True)
+    q, k, v, alpha_log, beta = args
+    split = 13
+    o1, st1 = chunk_gated_delta_torch(
+        q[:, :, :split], k[:, :, :split], v[:, :, :split],
+        alpha_log[:, :, :split], beta[:, :, :split],
+        chunk=8, output_final_state=True,
+    )
+    o2, st2 = chunk_gated_delta_torch(
+        q[:, :, split:], k[:, :, split:], v[:, :, split:],
+        alpha_log[:, :, split:], beta[:, :, split:],
+        chunk=8, initial_state=st1, output_final_state=True,
+    )
+    e_o = (torch.cat((o1, o2), dim=2) - o_full).abs().max().item()
+    e_s = (st2 - st_full).abs().max().item()
+    status = "OK " if (e_o < 1e-10 and e_s < 1e-10) else "FAIL"
+    ok = ok and status == "OK "
+    print(f"{status} state carry: o_err={e_o:.2e} state_err={e_s:.2e}")
+
     # стресс: очень сильный decay (log alpha ~ -20) — проверка на overflow в fp32
     args = ref_inputs(1, 2, 48, 32, 32, seed=99, decay=20.0)
     args64 = args

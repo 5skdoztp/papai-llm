@@ -59,10 +59,35 @@ def resolve_ckpt(path: str | Path | None,
     raise FileNotFoundError(f"чекпоинт не найден: {p}")
 
 
+def _torch_load_lazy(path: Path):
+    """Читает чекпоинт лениво (mmap), не материализуя чужие тензоры.
+
+    Для инференса нужны только веса модели: оптимизатор/EMA в полном
+    model.pt не должны попадать в RAM. ``mmap=True`` оставляет тензоры
+    отображёнными из файла, и страницы читаются только при обращении
+    (load_state_dict копирует лишь нужный state_dict). ``weights_only=True``
+    дополнительно запрещает произвольную распаковку pickle.
+    """
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    except Exception:
+        # старые/нестандартные метаданные: mmap всё ещё не читает лишние
+        # тензоры; последний фолбэк — обычная загрузка.
+        try:
+            return torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+        except Exception:
+            return torch.load(path, map_location="cpu", weights_only=False)
+
+
 def load_model(ckpt: str | Path | None = None, device: str = "cuda",
                dtype: str = "bfloat16", use_ema: bool = False,
                default_dir: str | Path = "runs/papai0.2-moe-2b"):
-    """Загружает QwenMoE из чекпоинта. Возвращает (model, cfg, meta)."""
+    """Загружает QwenMoE из чекпоинта. Возвращает (model, cfg, meta).
+
+    Обычный инференс читает только веса: новый ``weights.pt``-сайдкар (если
+    сохранён тренером) или ленивый mmap полного ``model.pt`` для старых
+    чекпоинтов. Полный optimizer/EMA в RAM не поднимаются.
+    """
     path = resolve_ckpt(ckpt, default_dir)
     if device == "cuda" and not torch.cuda.is_available():
         print("CUDA недоступна — переключаюсь на CPU")
@@ -73,7 +98,14 @@ def load_model(ckpt: str | Path | None = None, device: str = "cuda",
     if dtype not in _DTYPES:
         raise ValueError(f"dtype должен быть одним из {sorted(_DTYPES)}")
 
-    state = torch.load(path, map_location="cpu", weights_only=False)
+    sidecar = path.parent / "weights.pt"
+    loaded_path = path
+    if not use_ema and sidecar.is_file():
+        loaded_path = sidecar
+    state = _torch_load_lazy(loaded_path)
+    step = state.get("step")
+    has_ema = bool(state.get("has_ema")) if loaded_path == sidecar \
+        else bool(state.get("ema"))
 
     cfg_path = path.parent / "config.json"
     if cfg_path.is_file():
@@ -85,6 +117,9 @@ def load_model(ckpt: str | Path | None = None, device: str = "cuda",
         cfg = ModelConfig()
 
     model = QwenMoE(cfg)
+    # Сразу в целевой dtype/device: load_state_dict копирует веса из mmap
+    # без промежуточной fp32-копии всей модели.
+    model.to(device=device, dtype=_DTYPES[dtype])
     res = model.load_state_dict(state["model"], strict=False)
     # отсутствие router_bias допустимо (старые чекпоинты), всё остальное —
     # несовпадение конфигурации: молча работать со случайными весами нельзя
@@ -97,18 +132,6 @@ def load_model(ckpt: str | Path | None = None, device: str = "cuda",
             f"нет ключей {missing[:5]}, лишние {unexpected[:5]}"
         )
 
-    # engram-таблица лежит рядом с model.pt отдельным файлом.
-    # with_optim=False: для генерации/perplexity p32/m/v не нужны, а их
-    # распаковка из int8 стоила бы ~16 ГБ RAM и десятков секунд.
-    if getattr(model, "engram", None) is not None:
-        ep = path.parent / "engram.pt"
-        if not ep.is_file():
-            raise RuntimeError(
-                f"конфиг требует engram-таблицу, но {ep} отсутствует"
-            )
-        es = torch.load(ep, map_location="cpu", weights_only=False)
-        model.engram.load_state_dict(es["engram"], with_optim=False)
-
     used_ema = False
     if use_ema and state.get("ema"):
         own = model.state_dict()
@@ -117,16 +140,31 @@ def load_model(ckpt: str | Path | None = None, device: str = "cuda",
         merged.update({k: v for k, v in state["ema"].items() if k in own})
         model.load_state_dict(merged, strict=False)
         used_ema = True
+    del state
 
-    model.to(device=device, dtype=_DTYPES[dtype])
+    # engram-таблица лежит рядом с model.pt отдельным файлом.
+    # with_optim=False: для генерации/perplexity p32/m/v не нужны, а их
+    # распаковка из int8 стоила бы ~16 ГБ RAM и десятков секунд. Ленивая
+    # загрузка не читает optimizer-тензоры engram.pt вовсе.
+    if getattr(model, "engram", None) is not None:
+        ep = path.parent / "engram.pt"
+        if not ep.is_file():
+            raise RuntimeError(
+                f"конфиг требует engram-таблицу, но {ep} отсутствует"
+            )
+        es = _torch_load_lazy(ep)
+        model.engram.load_state_dict(es["engram"], with_optim=False)
+        del es
+
     model.router_bias_fp32()
     model.eval()
 
     meta = {
         "path": str(path),
-        "step": state.get("step"),
+        "source": str(loaded_path),
+        "step": step,
         "ema": used_ema,
-        "has_ema": bool(state.get("ema")),
+        "has_ema": has_ema,
         "dtype": dtype,
         "device": device,
         "missing_keys": list(res.missing_keys),
@@ -179,10 +217,13 @@ def generate(model: QwenMoE, prompt_ids, max_new_tokens: int = 128,
              repetition_penalty: float = 1.0, max_context: int | None = None,
              eos_id: int | None = None, seed: int | None = None,
              device: str | torch.device | None = None):
-    """Авторегрессионная генерация без KV-кэша (пересчёт префикса).
+    """Авторегрессионная генерация с KV/state-кэшем.
 
-    Возвращает (new_ids, elapsed_sec). Для тестовых прогонов этого достаточно:
-    на 2B модели ~10–20 токенов/с при коротком контексте.
+    Префикс считается один раз (prefill), затем каждый следующий токен идёт
+    через декодер по одному шагу с кэшами GQA/DeltaNet/PLE. При выходе за
+    ``max_context`` окно скользит (старые токены отбрасываются), поэтому кэш
+    перестраивается на последних ``max_context`` токенах — это эквивалентно
+    полному пересчёту видимого контекста. Возвращает (new_ids, elapsed_sec).
     """
     if device is None:
         device = next(model.parameters()).device
@@ -199,13 +240,23 @@ def generate(model: QwenMoE, prompt_ids, max_new_tokens: int = 128,
     ids = [int(i) for i in prompt_ids]
     if not ids:
         raise ValueError("пустой промпт")
+    if max_new_tokens <= 0:
+        return [], 0.0
     new_ids: list[int] = []
     t0 = time.perf_counter()
-    for _ in range(max_new_tokens):
-        ctx = ids[-max_context:]
-        x = torch.tensor([ctx], dtype=torch.long, device=device)
-        out = model(x, use_mtp=False, last_logits_only=True)
-        logits = out["logits"][0, -1]
+
+    def prefill(tokens: list[int]):
+        cache = model.new_cache(capacity=max_context, batch_size=1,
+                                device=device)
+        x = torch.tensor([tokens], dtype=torch.long, device=device)
+        out = model(x, use_mtp=False, last_logits_only=True, cache=cache)
+        return cache, out["logits"][0, -1]
+
+    ctx_len = min(len(ids), max_context)
+    cache, logits = prefill(ids[-ctx_len:])
+    cache_len = ctx_len
+
+    while len(new_ids) < max_new_tokens:
         if repetition_penalty != 1.0:
             logits = apply_repetition_penalty(
                 logits.clone(), ids[-max_context:], repetition_penalty
@@ -215,6 +266,20 @@ def generate(model: QwenMoE, prompt_ids, max_new_tokens: int = 128,
         new_ids.append(nxt)
         if eos_id is not None and nxt == eos_id:
             break
+        if len(new_ids) >= max_new_tokens:
+            break
+        desired_len = min(len(ids), max_context)
+        if desired_len == cache_len + 1:
+            # Продолжаем текущее окно одним токеном (позиция cache_len).
+            x = torch.tensor([[nxt]], dtype=torch.long, device=device)
+            out = model(x, use_mtp=False, last_logits_only=True, cache=cache)
+            logits = out["logits"][0, -1]
+            cache_len += 1
+        else:
+            # Окно сдвинулось (или промпт длиннее max_context): пересобираем
+            # кэш на последних max_context токенах с позиций 0.
+            cache, logits = prefill(ids[-desired_len:])
+            cache_len = desired_len
     return new_ids, time.perf_counter() - t0
 
 

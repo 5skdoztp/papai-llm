@@ -43,10 +43,13 @@ def gated_delta_naive(q, k, v, alpha_log, beta, scale=None):
     return out
 
 
-def chunk_gated_delta_torch(q, k, v, alpha_log, beta, scale=None, chunk=64):
+def chunk_gated_delta_torch(q, k, v, alpha_log, beta, scale=None, chunk=64,
+                            initial_state=None, output_final_state=False):
     """Чанковая реализация через WY-представление в относительных декаях.
 
     q,k: (B,H,T,K)  v: (B,H,T,V)  alpha_log,beta: (B,H,T)
+    initial_state: (B,H,V,K) или None; при output_final_state=True возвращает
+    (o, final_state) с тем же layout состояния, что и initial_state.
     Возвращает o: (B,H,T,V). Обратное распространение — через autograd.
 
     Математика (внутри чанка, g_i = cumsum log alpha; рекурсия Yang et al.,
@@ -88,7 +91,10 @@ def chunk_gated_delta_torch(q, k, v, alpha_log, beta, scale=None, chunk=64):
 
     g = alpha_log.cumsum(-1)                            # (B,H,NC,C)
     eye = torch.eye(C, device=dev, dtype=work)
-    state = q.new_zeros(B, H, V, K)
+    if initial_state is None:
+        state = q.new_zeros(B, H, V, K)
+    else:
+        state = initial_state.to(device=dev, dtype=work)
     out = q.new_empty(B, H, n_chunks, C, V)
 
     for c in range(n_chunks):
@@ -120,8 +126,10 @@ def chunk_gated_delta_torch(q, k, v, alpha_log, beta, scale=None, chunk=64):
         state = torch.exp(g_last[..., None, None]) * state \
             + d_scaled.transpose(-1, -2) @ k_c
 
-    o = out.reshape(B, H, -1, V)[:, :, :T]
-    return o.to(out_dtype)
+    o = out.reshape(B, H, -1, V)[:, :, :T].to(out_dtype)
+    if output_final_state:
+        return o, state
+    return o
 
 
 _USE_FLA: bool | None = None
@@ -140,12 +148,17 @@ def _fla_available() -> bool:
 
 
 def chunk_gated_delta(q, k, v, alpha_log, beta, scale=None, chunk=64,
-                      use_fla: bool | None = None):
+                      use_fla: bool | None = None, initial_state=None,
+                      output_final_state: bool = False):
     """Диспетчер: Triton-ядро fla (CUDA) -> torch-реализация (везде остальное).
 
     fla даёт на порядок меньшую константу на GPU (ядро вместо Python-цикла по
     чанкам); torch-путь численно эквивалентен (tests/test_gated_delta.py) и
     служит эталоном для fla: тест сравнивает оба пути между собой.
+
+    ``initial_state``/``output_final_state`` — для инкрементального инференса.
+    Наружный layout состояния единый: (B, H, V, K); fla внутри использует
+    (B, H, K, V), поэтому на границе делаем transpose.
     """
     if use_fla is None:
         use_fla = q.is_cuda and _fla_available()
@@ -159,10 +172,25 @@ def chunk_gated_delta(q, k, v, alpha_log, beta, scale=None, chunk=64,
         qf, kf, vf = q.to(dt), k.to(dt), v.to(dt)
         g = alpha_log.transpose(1, 2).to(dt).contiguous()
         b = beta.transpose(1, 2).to(dt).contiguous()
-        o, _ = chunk_gated_delta_rule(
+        init = None
+        if initial_state is not None:
+            # Состояние (B,H,K,V) в fp32: ht у fla всегда fp32, не теряем
+            # точность декодирования, понижая его до bf16 dt.
+            init = initial_state.transpose(-1, -2).to(torch.float32).contiguous()
+        o, final_state = chunk_gated_delta_rule(
             qf.transpose(1, 2).contiguous(), kf.transpose(1, 2).contiguous(),
             vf.transpose(1, 2).contiguous(),
             g=g, beta=b, scale=scale,
+            initial_state=init,
+            output_final_state=output_final_state,
         )
-        return o.transpose(1, 2)
-    return chunk_gated_delta_torch(q, k, v, alpha_log, beta, scale=scale, chunk=chunk)
+        o = o.transpose(1, 2)
+        if output_final_state:
+            if final_state is not None:
+                final_state = final_state.transpose(-1, -2)
+            return o, final_state
+        return o
+    return chunk_gated_delta_torch(
+        q, k, v, alpha_log, beta, scale=scale, chunk=chunk,
+        initial_state=initial_state, output_final_state=output_final_state,
+    )
