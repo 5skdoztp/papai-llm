@@ -22,6 +22,18 @@ import torch
 from torch import Tensor
 from torch.optim.optimizer import Optimizer
 
+try:
+    import triton
+    import triton.language as tl
+    from triton.language.extra import libdevice
+
+    _HAS_TRITON = True
+except Exception:  # noqa: BLE001
+    triton = None
+    tl = None
+    libdevice = None
+    _HAS_TRITON = False
+
 BLOCK = 2048          # размер блока квантования (как в bitsandbytes)
 # 16M элементов (~64 МиБ на fp32-буфер): меньше 219 чанков на 1.85B параметров
 # вместо 546 при 4M. Градиент тоже читается/кастится чанками, без полной
@@ -29,6 +41,49 @@ BLOCK = 2048          # размер блока квантования (как �
 CHUNK = 1 << 24
 QMAX = 127.0
 V_TINY = 1e-30        # пол v перед log()
+
+if _HAS_TRITON:
+    @triton.jit
+    def _adam_int8_kernel(p_ptr, g_ptr, mq_ptr, ms_ptr, lq_ptr, ls_ptr,
+                          b1, b2, step_scale, denom_add, decay,
+                          FIRST: tl.constexpr, BLOCK: tl.constexpr):
+        """Fused int8-AdamW для одного блока из BLOCK элементов.
+
+        Повторяет математику _adam_int8 (включая log-шкалу v и absmax
+        квантование), но без промежуточных fp32-тензоров в глобальной памяти.
+        """
+        pid = tl.program_id(0)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        g = tl.load(g_ptr + offs).to(tl.float32)
+        p = tl.load(p_ptr + offs).to(tl.float32)
+        ms = tl.load(ms_ptr + pid)
+        ls = tl.load(ls_ptr + pid)
+        mq = tl.load(mq_ptr + offs).to(tl.float32)
+        lq = tl.load(lq_ptr + offs).to(tl.float32)
+        qmax = 127.0
+        m = mq * (ms / qmax)
+        m = m * b1 + g * (1.0 - b1)
+        if FIRST:
+            v = g * g * (1.0 - b2)
+        else:
+            l = tl.maximum(lq * (ls / qmax), -60.0)
+            v = libdevice.exp(l) * b2 + g * g * (1.0 - b2)
+        am = tl.max(tl.abs(m), axis=0)
+        sm = tl.maximum(am, 1e-12)
+        mq_new = libdevice.rint(m * (qmax / sm)).to(tl.int32)
+        mq_new = tl.minimum(tl.maximum(mq_new, -127), 127).to(tl.int8)
+        l_new = libdevice.log(tl.maximum(v, 1e-30))
+        al = tl.max(tl.abs(l_new), axis=0)
+        sl = tl.maximum(al, 1e-12)
+        lq_new = libdevice.rint(l_new * (qmax / sl)).to(tl.int32)
+        lq_new = tl.minimum(tl.maximum(lq_new, -127), 127).to(tl.int8)
+        upd = (m * step_scale) / (libdevice.sqrt(v) + denom_add)
+        p_new = p * decay - upd
+        tl.store(p_ptr + offs, p_new.to(p_ptr.dtype.element_ty))
+        tl.store(mq_ptr + offs, mq_new)
+        tl.store(lq_ptr + offs, lq_new)
+        tl.store(ms_ptr + pid, sm)
+        tl.store(ls_ptr + pid, sl)
 
 
 def _quantize_absmax(x: Tensor) -> tuple[Tensor, Tensor]:
@@ -90,6 +145,16 @@ class Int8AdamW(Optimizer):
                 bc2 = 1 - beta2**t
                 if self.exact:
                     self._adam_exact(p, st, beta1, beta2, lr, eps, wd, bc1, bc2)
+                elif (
+                    _HAS_TRITON
+                    and p.is_cuda
+                    and st["numel"] % BLOCK == 0
+                    and p.is_contiguous()
+                    and p.grad.is_contiguous()
+                ):
+                    self._adam_int8_cuda(
+                        p, st, beta1, beta2, lr, eps, wd, bc1, bc2, t
+                    )
                 else:
                     self._adam_int8(p, st, beta1, beta2, lr, eps, wd, bc1, bc2, t)
         return loss
@@ -151,6 +216,21 @@ class Int8AdamW(Optimizer):
             mp.mul_(1 - lr * wd)
         mp.sub_(step)
         p.copy_(mp)  # bf16-копия для forward; fp32-мастер хранит разрешение
+
+    @staticmethod
+    def _adam_int8_cuda(p, st, b1, b2, lr, eps, wd, bc1, bc2, t) -> None:
+        """Fused Triton-путь для CUDA-параметров, кратных BLOCK."""
+        sqrt_bc2 = math.sqrt(bc2)
+        step_scale = lr * sqrt_bc2 / bc1
+        denom_add = eps * sqrt_bc2
+        decay = 1 - lr * wd if wd else 1.0
+        p_flat = p.detach().reshape(-1)
+        g_flat = p.grad.detach().reshape(-1)
+        _adam_int8_kernel[(st["n_blocks"],)](
+            p_flat, g_flat, st["m_q"], st["m_s"], st["l_q"], st["l_s"],
+            float(b1), float(b2), float(step_scale), float(denom_add),
+            float(decay), FIRST=(t == 1), BLOCK=BLOCK, num_warps=8,
+        )
 
     @staticmethod
     def _adam_int8(p, st, b1, b2, lr, eps, wd, bc1, bc2, t) -> None:
