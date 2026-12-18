@@ -298,13 +298,14 @@ class GatedAttention(nn.Module):
         k = apply_rope(k, cos, sin)
 
         if cache is None:
-            if self.repeats > 1:
-                k = k.repeat_interleave(self.repeats, dim=1)
-                v = v.repeat_interleave(self.repeats, dim=1)
-
+            # GQA без repeat_interleave: SDPA с enable_gqa читает K/V с nkv
+            # головами напрямую, не материализуя repeats копий на 12 голов.
+            enable_gqa = self.repeats > 1
             if doc_ctx is None:
                 o = F.scaled_dot_product_attention(
-                    q, k, v, is_causal=True, scale=self.attn_scale)
+                    q, k, v, is_causal=True, scale=self.attn_scale,
+                    enable_gqa=enable_gqa,
+                )
             else:
                 # Внимание по каждому документу отдельно: упакованное окно
                 # содержит несколько документов через </s>, и без границ
@@ -319,6 +320,7 @@ class GatedAttention(nn.Module):
                             q[b:b + 1, :, s:e], k[b:b + 1, :, s:e],
                             v[b:b + 1, :, s:e],
                             is_causal=True, scale=self.attn_scale,
+                            enable_gqa=enable_gqa,
                         )
                         for (s, e) in segs
                     ], dim=2))
