@@ -307,9 +307,9 @@ def test_cli_e2e():
             "--temperature", "0", "--seed", "7", "--no-stats",
         ]
 
-        # многоходовой stdin: две реплики через /clear и /reset, затем выход
+        # многоходовой stdin: /clear и /reset сбрасывают историю, затем выход
         proc = subprocess.run(
-            base, input="Привет\n/clear\n/reset\nПока\n/exit\n",
+            base, input="Привет\n/clear\nПока\n/reset\nЕщё\n/exit\n",
             text=True, capture_output=True, cwd=ROOT, env=env, timeout=180,
         )
         assert proc.returncode == 0, proc.stderr
@@ -321,10 +321,12 @@ def test_cli_e2e():
         r1, _ = ref.ask("Привет")
         ref.reset()
         r2, _ = ref.ask("Пока")
-        assert proc.stdout == r1 + "\n" + r2 + "\n", (
-            repr(proc.stdout), repr(r1 + "\n" + r2 + "\n")
+        ref.reset()
+        r3, _ = ref.ask("Ещё")
+        assert proc.stdout == r1 + "\n" + r2 + "\n" + r3 + "\n", (
+            repr(proc.stdout), repr(r1 + "\n" + r2 + "\n" + r3 + "\n")
         )
-        assert "история очищена" in proc.stderr
+        assert proc.stderr.count("история очищена") >= 2
 
         # one-shot через --prompt
         proc2 = subprocess.run(
