@@ -99,20 +99,15 @@ def test_format_prompt():
         system="будь краток",
     )
     assert text == (
-        "Система: будь краток\n"
-        "Пользователь: привет\nАссистент: здорово\n"
-        "Пользователь: как дела\nАссистент: норм\n"
-        "Пользователь: а ты?\nАссистент: "
+        "будь краток\n"
+        "привет\nздорово\n"
+        "как дела\nнорм\n"
+        "а ты?\n"
     ), repr(text)
     assert "</s>" not in text
+    assert "Пользователь:" not in text and "Ассистент:" not in text
     # без системы и истории
-    assert format_chat_prompt([], "hi") == (
-        "Пользователь: hi\nАссистент: "
-    )
-    # кастомные метки ролей
-    assert format_chat_prompt([], "x", user_tag="U", assistant_tag="A") == (
-        "U: x\nA: "
-    )
+    assert format_chat_prompt([], "hi") == "hi\n"
     print("OK: формат чат-промпта")
 
 
@@ -210,7 +205,6 @@ def test_context_trimming():
     session = ChatSession(
         model, tok, max_context=96, max_new_tokens=16,
         temperature=0, seed=3, system="да", device="cpu",
-        user_tag="U", assistant_tag="A", system_tag="S",
     )
     assert session.prompt_budget == 80
     saw_trim = False
@@ -227,7 +221,7 @@ def test_context_trimming():
         assert len(session.history) >= 1
     assert saw_trim, "история не обрезалась при тесном окне"
     # системная реплика остаётся в начале промпта (пока влезает)
-    assert session.format_prompt("x").startswith("S: да\n")
+    assert session.format_prompt("x").startswith("да\n")
 
     # одна огромная реплика режется по токенам до бюджета
     long_msg = "Привет " * 100
@@ -332,7 +326,18 @@ def test_cli_e2e():
         )
         assert proc2.returncode == 0, proc2.stderr
         assert proc2.stdout == r1 + "\n", (repr(proc2.stdout), repr(r1))
-    print("OK: CLI-чат (stdin-диалог, /reset, /exit, --prompt)")
+
+        # цвет текста ответа (--color always) и отсутствие меток ролей
+        proc3 = subprocess.run(
+            base + ["--prompt", "Привет", "--color", "always"],
+            text=True, capture_output=True, cwd=ROOT, env=env, timeout=180,
+        )
+        assert proc3.returncode == 0, proc3.stderr
+        assert "\x1b[32m" in proc3.stdout and "\x1b[0m" in proc3.stdout
+        assert r1 in proc3.stdout
+        for stream in (proc.stdout, proc.stderr, proc3.stdout, proc3.stderr):
+            assert "Ассистент:" not in stream and "Вы:" not in stream
+    print("OK: CLI-чат (stdin-диалог, /reset, /exit, --prompt, цвета)")
 
 
 def main():

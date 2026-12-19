@@ -13,8 +13,10 @@
         --system "Ты — математик." --temperature 0.7 --top-p 0.9 \
         --max-context 8192
 
-В интерактивном режиме: ``/reset`` — сбросить историю, ``/help`` — справка,
-``/exit`` (или ``/quit``, Ctrl+D) — выход, Ctrl+C — прервать ответ.
+В интерактивном режиме вопрос вводится после приглашения ``>`` (ввод
+голубой, ответ зелёный; ``--color auto/always/never``): ``/reset`` — сбросить
+историю, ``/help`` — справка, ``/exit`` (или ``/quit``, Ctrl+D) — выход,
+Ctrl+C — прервать ответ. Метки ролей в модель не передаются.
 """
 
 import os
@@ -29,15 +31,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import torch  # noqa: E402
 
-from moe_llm.chat import (  # noqa: E402
-    ChatSession,
-    StreamDecoder,
-    DEFAULT_ASSISTANT_TAG,
-    DEFAULT_SYSTEM_TAG,
-    DEFAULT_USER_TAG,
-)
+from moe_llm.chat import ChatSession, StreamDecoder  # noqa: E402
 from moe_llm.data import load_tokenizer  # noqa: E402
 from moe_llm.inference import load_model  # noqa: E402
+
+RESET = "\x1b[0m"
+USER_COLOR = "\x1b[36m"
+ASSISTANT_COLOR = "\x1b[32m"
 
 HELP = """Команды:
   /reset — сбросить историю диалога
@@ -62,25 +62,49 @@ def _print_stats(stats: dict) -> None:
     print("[" + " · ".join(parts) + "]", file=sys.stderr, flush=True)
 
 
-def run_turn(session: ChatSession, user_text: str, *, show_role: bool,
-             show_stats: bool) -> None:
-    """Одна реплика с потоковым выводом ответа."""
+def run_turn(session: ChatSession, user_text: str, *, show_stats: bool,
+             color: bool) -> None:
+    """Одна реплика с потоковым выводом ответа (ответ — цветом ассистента)."""
     decoder = StreamDecoder(session.tokenizer)
-    if show_role:
-        print(f"{session.assistant_tag}: ", end="", flush=True)
+    if color:
+        sys.stdout.write(ASSISTANT_COLOR)
+        sys.stdout.flush()
 
     def on_token(token_id: int) -> None:
         delta = decoder.feed(token_id)
         if delta:
             print(delta, end="", flush=True)
 
-    reply, stats = session.ask(user_text, on_token=on_token)
-    tail = decoder.finish()
-    if tail:
-        print(tail, end="", flush=True)
-    print(flush=True)
+    try:
+        reply, stats = session.ask(user_text, on_token=on_token)
+        tail = decoder.finish()
+        if tail:
+            print(tail, end="", flush=True)
+        print(flush=True)
+    finally:
+        if color:
+            sys.stdout.write(RESET)
+            sys.stdout.flush()
     if show_stats:
         _print_stats(stats)
+
+
+def _read_input(interactive: bool, color: bool) -> str:
+    """Строка пользователя: в интерактивном режиме с приглашением ``>``."""
+    if not interactive:
+        line = sys.stdin.readline()
+        if line == "":
+            raise EOFError
+        return line.rstrip("\n")
+    if not color:
+        return input("> ")
+    sys.stdout.write(USER_COLOR + "> ")
+    sys.stdout.flush()
+    try:
+        return input()
+    finally:
+        sys.stdout.write(RESET)
+        sys.stdout.flush()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -103,9 +127,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--repetition-penalty", type=float, default=1.0)
     ap.add_argument("--seed", type=int, default=1234)
-    ap.add_argument("--user-tag", default=DEFAULT_USER_TAG)
-    ap.add_argument("--assistant-tag", default=DEFAULT_ASSISTANT_TAG)
-    ap.add_argument("--system-tag", default=DEFAULT_SYSTEM_TAG)
+    ap.add_argument("--color", choices=["auto", "always", "never"], default="auto",
+                    help="цвета: пользователь — голубой, ответ — зелёный "
+                         "(auto — только в терминале)")
     ap.add_argument("--no-stats", action="store_true",
                     help="не печатать строку статистики после ответа")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -150,9 +174,6 @@ def main(argv: list[str] | None = None) -> int:
             repetition_penalty=args.repetition_penalty,
             seed=args.seed,
             system=args.system,
-            user_tag=args.user_tag,
-            assistant_tag=args.assistant_tag,
-            system_tag=args.system_tag,
         )
     except ValueError as e:
         ap.error(str(e))
@@ -173,6 +194,9 @@ def main(argv: list[str] | None = None) -> int:
     for line in header:
         print(line, file=sys.stderr)
     show_stats = not args.no_stats
+    color = args.color == "always" or (
+        args.color == "auto" and sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+    )
 
     if args.prompt is not None:
         prompt_text = sys.stdin.read() if args.prompt == "-" else args.prompt
@@ -180,25 +204,18 @@ def main(argv: list[str] | None = None) -> int:
         if not prompt_text.strip():
             ap.error("пустой промпт")
         try:
-            run_turn(session, prompt_text, show_role=False,
-                     show_stats=show_stats)
+            run_turn(session, prompt_text, show_stats=show_stats, color=color)
         except KeyboardInterrupt:
             print(file=sys.stderr)
         return 0
 
     interactive = sys.stdin.isatty()
-    hint = "чат: /reset, /help, /exit; Ctrl+C — прервать ответ"
+    hint = "чат: > запрос, /reset, /help, /exit; Ctrl+C — прервать ответ"
     if interactive:
         print(hint, file=sys.stderr)
     while True:
         try:
-            if interactive:
-                line = input("Вы: ")
-            else:
-                line = sys.stdin.readline()
-                if line == "":
-                    break
-                line = line.rstrip("\n")
+            line = _read_input(interactive, color)
         except EOFError:
             break
         except KeyboardInterrupt:
@@ -222,8 +239,7 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
             continue
         try:
-            run_turn(session, text, show_role=interactive,
-                     show_stats=show_stats)
+            run_turn(session, text, show_stats=show_stats, color=color)
         except KeyboardInterrupt:
             print(file=sys.stderr)
             continue

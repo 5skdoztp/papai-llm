@@ -1,13 +1,12 @@
 """Чат-сессия поверх инференса: история реплик, обрезка контекста, стриминг.
 
-Модель — базовая (обученного chat-template нет), поэтому формат диалога
-простой текстовый: реплики с метками ролей::
+Модель — базовая (обученного chat-template нет), поэтому реплики идут в
+модель как обычный текст без меток ролей, по одной реплике на строку::
 
-    Система: ...
-    Пользователь: ...
-    Ассистент: ...
-    Пользователь: ...
-    Ассистент:
+    <системный текст>
+    <реплика пользователя>
+    <ответ ассистента>
+    <реплика пользователя>
 
 Служебные токены (``</s>`` и т.п.) между репликами не ставятся: EOS в этой
 модели — граница документа, и на ней обнуляются маска внимания, состояние
@@ -26,28 +25,21 @@ from typing import Callable
 
 from .inference import generate
 
-DEFAULT_USER_TAG = "Пользователь"
-DEFAULT_ASSISTANT_TAG = "Ассистент"
-DEFAULT_SYSTEM_TAG = "Система"
-
-
 def format_chat_prompt(
     history: list[tuple[str, str]],
     user_text: str,
     *,
     system: str = "",
-    user_tag: str = DEFAULT_USER_TAG,
-    assistant_tag: str = DEFAULT_ASSISTANT_TAG,
-    system_tag: str = DEFAULT_SYSTEM_TAG,
 ) -> str:
-    """Текст промпта: система, история пар (пользователь, ассистент),
-    новая реплика пользователя и открытый префикс ответа ассистента."""
+    """Текст промпта без меток ролей: системный текст, история пар
+    (пользователь, ассистент) и новая реплика пользователя, каждая с новой
+    строки."""
     parts: list[str] = []
     if system:
-        parts.append(f"{system_tag}: {system}\n")
+        parts.append(f"{system}\n")
     for user, assistant in history:
-        parts.append(f"{user_tag}: {user}\n{assistant_tag}: {assistant}\n")
-    parts.append(f"{user_tag}: {user_text}\n{assistant_tag}: ")
+        parts.append(f"{user}\n{assistant}\n")
+    parts.append(f"{user_text}\n")
     return "".join(parts)
 
 
@@ -109,9 +101,6 @@ class ChatSession:
         repetition_penalty: float = 1.0,
         seed: int | None = 1234,
         system: str = "",
-        user_tag: str = DEFAULT_USER_TAG,
-        assistant_tag: str = DEFAULT_ASSISTANT_TAG,
-        system_tag: str = DEFAULT_SYSTEM_TAG,
         device: str | None = None,
     ):
         self.model = model
@@ -131,9 +120,6 @@ class ChatSession:
         self.repetition_penalty = float(repetition_penalty)
         self.seed = seed
         self.system = system
-        self.user_tag = user_tag
-        self.assistant_tag = assistant_tag
-        self.system_tag = system_tag
         self.device = device
         self.eos_id = tokenizer.token_to_id("</s>")
         self.history: list[tuple[str, str]] = []
@@ -153,9 +139,6 @@ class ChatSession:
             self.history,
             user_text,
             system=self.system,
-            user_tag=self.user_tag,
-            assistant_tag=self.assistant_tag,
-            system_tag=self.system_tag,
         )
 
     def _encode_prompt(self, user_text: str):
