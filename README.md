@@ -134,7 +134,7 @@ rm runs/papai03-moe-2b/STOP      # обязательно убрать пере�
 .venv/bin/python tools/generate.py --ckpt runs/papai03-moe-2b/step-500 \
     --prompt "Нейросети — это" --temperature 0 --max-new-tokens 64
 
-# интерактивный чат: история реплик, потоковый вывод, /reset, /help, /exit
+# интерактивный чат: история реплик, потоковый вывод, /clear, /reset, /help, /exit
 .venv/bin/python tools/chat.py --ckpt runs/papai03-moe-2b/step-21000
 # один вопрос и выход (ответ — в stdout, статистика — в stderr)
 .venv/bin/python tools/chat.py --ckpt runs/papai03-moe-2b/step-21000 \

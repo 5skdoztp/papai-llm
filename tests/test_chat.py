@@ -307,12 +307,13 @@ def test_cli_e2e():
             "--temperature", "0", "--seed", "7", "--no-stats",
         ]
 
-        # многоходовой stdin: две реплики через /reset, затем выход
+        # многоходовой stdin: две реплики через /clear и /reset, затем выход
         proc = subprocess.run(
-            base, input="Привет\n/reset\nПока\n/exit\n",
+            base, input="Привет\n/clear\n/reset\nПока\n/exit\n",
             text=True, capture_output=True, cwd=ROOT, env=env, timeout=180,
         )
         assert proc.returncode == 0, proc.stderr
+        assert "неизвестная команда" not in proc.stderr, proc.stderr
         ref = ChatSession(
             loaded, tok, max_context=64, max_new_tokens=4,
             temperature=0, seed=7, device="cpu",

@@ -13,8 +13,9 @@
         --system "Ты — математик." --temperature 0.7 --top-p 0.9 \
         --max-context 8192
 
-В интерактивном режиме: ``/reset`` — очистить историю, ``/help`` — справка,
-``/exit`` (или ``/quit``, Ctrl+D) — выход, Ctrl+C — прервать ответ.
+В интерактивном режиме: ``/clear`` — очистить экран, ``/reset`` — очистить
+историю, ``/help`` — справка, ``/exit`` (или ``/quit``, Ctrl+D) — выход,
+Ctrl+C — прервать ответ.
 """
 
 import os
@@ -40,6 +41,7 @@ from moe_llm.data import load_tokenizer  # noqa: E402
 from moe_llm.inference import load_model  # noqa: E402
 
 HELP = """Команды:
+  /clear — очистить экран (история сохраняется)
   /reset — очистить историю диалога
   /help  — эта справка
   /exit, /quit — выйти (также Ctrl+D)
@@ -157,23 +159,21 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as e:
         ap.error(str(e))
 
-    print(
+    header = [
         f"чекпоинт: {meta['path']} (шаг {meta['step']}, "
-        f"EMA={'да' if meta['ema'] else 'нет'}, {meta['dtype']}/{meta['device']})",
-        file=sys.stderr,
-    )
+        f"EMA={'да' if meta['ema'] else 'нет'}, {meta['dtype']}/{meta['device']})"
+    ]
     if meta["missing_keys"]:
-        print(f"внимание: нет ключей: {meta['missing_keys'][:5]}",
-              file=sys.stderr)
+        header.append(f"внимание: нет ключей: {meta['missing_keys'][:5]}")
     if meta["unexpected_keys"]:
-        print(f"внимание: лишние ключи: {meta['unexpected_keys'][:5]}",
-              file=sys.stderr)
-    print(
+        header.append(f"внимание: лишние ключи: {meta['unexpected_keys'][:5]}")
+    header.append(
         f"контекст {max_context} ток (промпт ≤ {session.prompt_budget}, "
         f"ответ ≤ {args.max_new_tokens}); t={args.temperature}, "
-        f"top-k={args.top_k}, top-p={args.top_p}",
-        file=sys.stderr,
+        f"top-k={args.top_k}, top-p={args.top_p}"
     )
+    for line in header:
+        print(line, file=sys.stderr)
     show_stats = not args.no_stats
 
     if args.prompt is not None:
@@ -189,9 +189,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     interactive = sys.stdin.isatty()
+    hint = "чат: /clear, /reset, /help, /exit; Ctrl+C — прервать ответ"
     if interactive:
-        print("чат: /reset, /help, /exit; Ctrl+C — прервать ответ",
-              file=sys.stderr)
+        print(hint, file=sys.stderr)
     while True:
         try:
             if interactive:
@@ -212,6 +212,15 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if text in ("/exit", "/quit"):
             break
+        if text == "/clear":
+            if sys.stdout.isatty():
+                sys.stdout.write("\033[2J\033[H")
+                sys.stdout.flush()
+                for line in header:
+                    print(line, file=sys.stderr)
+                if interactive:
+                    print(hint, file=sys.stderr)
+            continue
         if text == "/reset":
             session.reset()
             print("история очищена", file=sys.stderr)
