@@ -170,6 +170,7 @@ tools/         — count_params.py (поиск конфигураций), build_
                  build_mix/build_corpus, smoke, generate, chat, perplexity,
                  infer_check
 train.py       — точка входа
+ARCHITECTURE.md — схема текущей архитектуры модели (Mermaid)
 ```
 
 ## Память на 16 ГБ
