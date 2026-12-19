@@ -140,7 +140,8 @@ rm runs/papai03-moe-2b/STOP      # обязательно убрать пере�
 .venv/bin/python tools/chat.py --ckpt runs/papai03-moe-2b/step-21000 \
     --prompt "Москва — столица" --max-new-tokens 64 --temperature 0
 # в чате приглашение «>», ввод голубой, ответ зелёный; метки ролей в промпт
-# модели не передаются; --color always/never управляет цветом
+# модели не передаются; между репликами ставится </s> (каждый ход — отдельный
+# документ); --no-turn-eos оставляет диалог одним документом; --color always/never
 
 # perplexity/loss на held-out или своём тексте
 .venv/bin/python tools/perplexity.py --eval-bin data/ru/heldout_fw2-math.bin

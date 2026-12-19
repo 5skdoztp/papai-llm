@@ -100,15 +100,19 @@ def test_format_prompt():
     )
     assert text == (
         "будь краток\n"
-        "привет\nздорово\n"
-        "как дела\nнорм\n"
+        "привет\nздорово\n</s>\n"
+        "как дела\nнорм\n</s>\n"
         "а ты?\n"
     ), repr(text)
-    assert "</s>" not in text
+    assert text.count("</s>") == 2
     assert "Пользователь:" not in text and "Ассистент:" not in text
     # без системы и истории
     assert format_chat_prompt([], "hi") == "hi\n"
-    print("OK: формат чат-промпта")
+    # turn_eos=False — старый режим: весь диалог одним документом
+    assert format_chat_prompt(
+        [("привет", "здорово")], "а ты?", turn_eos=False
+    ) == "привет\nздорово\nа ты?\n"
+    print("OK: формат чат-промпта (с EOS между репликами)")
 
 
 def test_stream_decoder(tok_path: Path):
@@ -179,6 +183,7 @@ def test_session_streaming_matches_generate():
         format_chat_prompt([("Привет", reply)], "Как дела?"),
         add_special_tokens=False,
     ).ids
+    assert prompt2.count(EOS) == 1, prompt2
     expected2, _ = generate(
         model, prompt2, max_new_tokens=10, temperature=0.8, top_k=20,
         top_p=0.9, max_context=128, eos_id=EOS, seed=12, device="cpu",

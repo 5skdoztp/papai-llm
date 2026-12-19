@@ -6,20 +6,22 @@
     <системный текст>
     <реплика пользователя>
     <ответ ассистента>
+    </s>
     <реплика пользователя>
 
-Служебные токены (``</s>`` и т.п.) между репликами не ставятся: EOS в этой
-модели — граница документа, и на ней обнуляются маска внимания, состояние
-DeltaNet и PLE-свёртка. Без EOS весь диалог остаётся одним документом:
-``doc_ctx`` содержит один сегмент, document masking не разделяет реплики,
-внимание видит предыдущие реплики, а состояние DeltaNet и PLE-свёртка
-проходят через весь диалог. EOS, сгенерированный как конец ответа,
-останавливает генерацию и в историю не попадает.
+EOS в этой модели — граница документа: на нём обнуляются маска внимания,
+состояние DeltaNet и PLE-свёртка. Поэтому между завершёнными репликами
+ставится ``</s>`` (``turn_eos=True``): каждый следующий ход — отдельный
+документ, и состояние не тянется через весь диалог. Обратная сторона —
+предыдущие реплики после EOS не видны attention; это осознанный
+stateless-режим чата. ``turn_eos=False`` возвращает старый режим, где весь
+диалог — один документ и история видна модели.
+
+EOS, сгенерированный как конец ответа, останавливает генерацию и в историю
+не попадает; границу между ходами задаёт только ``format_chat_prompt``.
 
 Кэш инференса между репликами не переиспользуется: каждая реплика заново
-префиллит видимую историю (проще и корректно при скользящем окне). Поэтому
-состояние не переносится из предыдущей генерации, но внутри нового префилла
-оно единое для всех реплик.
+префиллит видимую историю (проще и корректно при скользящем окне).
 """
 
 from __future__ import annotations
@@ -29,20 +31,27 @@ from typing import Callable
 
 from .inference import generate
 
+TURN_EOS = "</s>"
+
+
 def format_chat_prompt(
     history: list[tuple[str, str]],
     user_text: str,
     *,
     system: str = "",
+    turn_eos: bool = True,
 ) -> str:
     """Текст промпта без меток ролей: системный текст, история пар
     (пользователь, ассистент) и новая реплика пользователя, каждая с новой
-    строки."""
+    строки. При ``turn_eos`` после каждой завершённой пары ставится ``</s>``,
+    чтобы следующий ход начался с нового документа."""
     parts: list[str] = []
     if system:
         parts.append(f"{system}\n")
     for user, assistant in history:
         parts.append(f"{user}\n{assistant}\n")
+        if turn_eos:
+            parts.append(f"{TURN_EOS}\n")
     parts.append(f"{user_text}\n")
     return "".join(parts)
 
@@ -105,6 +114,7 @@ class ChatSession:
         repetition_penalty: float = 1.0,
         seed: int | None = 1234,
         system: str = "",
+        turn_eos: bool = True,
         device: str | None = None,
     ):
         self.model = model
@@ -124,6 +134,7 @@ class ChatSession:
         self.repetition_penalty = float(repetition_penalty)
         self.seed = seed
         self.system = system
+        self.turn_eos = bool(turn_eos)
         self.device = device
         self.eos_id = tokenizer.token_to_id("</s>")
         self.history: list[tuple[str, str]] = []
@@ -143,6 +154,7 @@ class ChatSession:
             self.history,
             user_text,
             system=self.system,
+            turn_eos=self.turn_eos,
         )
 
     def _encode_prompt(self, user_text: str):

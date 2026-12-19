@@ -117,6 +117,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="один вопрос и выход; '-' — прочитать из stdin")
     ap.add_argument("--system", default="",
                     help="системная реплика (в начало диалога)")
+    ap.add_argument("--no-turn-eos", action="store_true",
+                    help="не ставить </s> между репликами (история видна, "
+                         "но DeltaNet/PLE state тянется через весь диалог)")
     ap.add_argument("--max-context", type=int, default=None,
                     help="окно контекста (по умолчанию min(max_position_embeddings, 8192))")
     ap.add_argument("--max-new-tokens", type=int, default=256,
@@ -174,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
             repetition_penalty=args.repetition_penalty,
             seed=args.seed,
             system=args.system,
+            turn_eos=not args.no_turn_eos,
         )
     except ValueError as e:
         ap.error(str(e))
