@@ -134,6 +134,12 @@ rm runs/papai03-moe-2b/STOP      # обязательно убрать пере�
 .venv/bin/python tools/generate.py --ckpt runs/papai03-moe-2b/step-500 \
     --prompt "Нейросети — это" --temperature 0 --max-new-tokens 64
 
+# интерактивный чат: история реплик, потоковый вывод, /reset, /help, /exit
+.venv/bin/python tools/chat.py --ckpt runs/papai03-moe-2b/step-21000
+# один вопрос и выход (ответ — в stdout, статистика — в stderr)
+.venv/bin/python tools/chat.py --ckpt runs/papai03-moe-2b/step-21000 \
+    --prompt "Москва — столица" --max-new-tokens 64 --temperature 0
+
 # perplexity/loss на held-out или своём тексте
 .venv/bin/python tools/perplexity.py --eval-bin data/ru/heldout_fw2-math.bin
 .venv/bin/python tools/perplexity.py --text-file README.md --limit-tokens 200000
@@ -157,8 +163,10 @@ moe_llm/
   data.py      —FineWeb2-HQ rus / Habr / ruWiki, интерливинг, BPE, mmap
   trainer.py   — цикл: bf16-автокаст, grad accum, cosine, балансировка MoE
   inference.py — загрузка чекпоинта, сэмплирование, генерация, perplexity
+  chat.py      — чат-сессия: история реплик, обрезка окна, стриминг
 tools/         — count_params.py (поиск конфигураций), build_tokenizer_math,
-                 build_mix/build_corpus, smoke, generate, perplexity, infer_check
+                 build_mix/build_corpus, smoke, generate, chat, perplexity,
+                 infer_check
 train.py       — точка входа
 ```
 

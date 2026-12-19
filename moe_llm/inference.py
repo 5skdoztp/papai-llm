@@ -1,6 +1,7 @@
 """Инференс: загрузка чекпоинта, сэмплирование, генерация, perplexity.
 
 Скрипты — тонкие обёртки:
+    tools/chat.py         — интерактивный чат с историей и потоковым выводом;
     tools/generate.py     — генерация текста;
     tools/perplexity.py   — loss/perplexity на тексте или eval-бинарнике;
     tools/infer_check.py  — автоматические проверки инференса.
@@ -13,6 +14,7 @@ import math
 import time
 from dataclasses import fields
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import torch
@@ -218,7 +220,8 @@ def generate(model: QwenMoE, prompt_ids, max_new_tokens: int = 128,
              temperature: float = 0.8, top_k: int = 50, top_p: float = 0.95,
              repetition_penalty: float = 1.0, max_context: int | None = None,
              eos_id: int | None = None, seed: int | None = None,
-             device: str | torch.device | None = None):
+             device: str | torch.device | None = None,
+             on_token: Callable[[int], None] | None = None):
     """Авторегрессионная генерация с KV/state-кэшем.
 
     Префикс считается один раз (prefill), затем каждый следующий токен идёт
@@ -226,6 +229,10 @@ def generate(model: QwenMoE, prompt_ids, max_new_tokens: int = 128,
     ``max_context`` окно скользит (старые токены отбрасываются), поэтому кэш
     перестраивается на последних ``max_context`` токенах — это эквивалентно
     полному пересчёту видимого контекста. Возвращает (new_ids, elapsed_sec).
+
+    ``on_token(token_id)``, если задан, вызывается для каждого нового токена
+    (включая завершающий EOS) сразу после сэмплирования — для потокового
+    вывода. Исключение из callback прерывает генерацию.
     """
     if device is None:
         device = next(model.parameters()).device
@@ -266,6 +273,8 @@ def generate(model: QwenMoE, prompt_ids, max_new_tokens: int = 128,
         nxt = sample_next_token(logits, temperature, top_k, top_p, gen)
         ids.append(nxt)
         new_ids.append(nxt)
+        if on_token is not None:
+            on_token(nxt)
         if eos_id is not None and nxt == eos_id:
             break
         if len(new_ids) >= max_new_tokens:
