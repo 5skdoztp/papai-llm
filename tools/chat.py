@@ -13,9 +13,8 @@
         --system "Ты — математик." --temperature 0.7 --top-p 0.9 \
         --max-context 8192
 
-В интерактивном режиме: ``/clear`` — очистить экран и историю, ``/reset`` —
-очистить только историю, ``/help`` — справка, ``/exit`` (или ``/quit``,
-Ctrl+D) — выход, Ctrl+C — прервать ответ.
+В интерактивном режиме: ``/reset`` — сбросить историю, ``/help`` — справка,
+``/exit`` (или ``/quit``, Ctrl+D) — выход, Ctrl+C — прервать ответ.
 """
 
 import os
@@ -41,8 +40,7 @@ from moe_llm.data import load_tokenizer  # noqa: E402
 from moe_llm.inference import load_model  # noqa: E402
 
 HELP = """Команды:
-  /clear — очистить экран и сбросить историю диалога
-  /reset — сбросить историю диалога (без очистки экрана)
+  /reset — сбросить историю диалога
   /help  — эта справка
   /exit, /quit — выйти (также Ctrl+D)
 Ctrl+C во время ответа прерывает генерацию (частичный ответ остаётся в истории)."""
@@ -189,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     interactive = sys.stdin.isatty()
-    hint = "чат: /clear, /reset, /help, /exit; Ctrl+C — прервать ответ"
+    hint = "чат: /reset, /help, /exit; Ctrl+C — прервать ответ"
     if interactive:
         print(hint, file=sys.stderr)
     while True:
@@ -212,16 +210,6 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if text in ("/exit", "/quit"):
             break
-        if text == "/clear":
-            session.reset()
-            if sys.stdout.isatty() and interactive:
-                sys.stdout.write("\033[2J\033[H")
-                sys.stdout.flush()
-                for line in header:
-                    print(line, file=sys.stderr)
-                print(hint, file=sys.stderr)
-            print("история очищена", file=sys.stderr)
-            continue
         if text == "/reset":
             session.reset()
             print("история очищена", file=sys.stderr)

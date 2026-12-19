@@ -307,13 +307,12 @@ def test_cli_e2e():
             "--temperature", "0", "--seed", "7", "--no-stats",
         ]
 
-        # многоходовой stdin: /clear и /reset сбрасывают историю, затем выход
+        # многоходовой stdin: /reset сбрасывает историю, затем выход
         proc = subprocess.run(
-            base, input="Привет\n/clear\nПока\n/reset\nЕщё\n/exit\n",
+            base, input="Привет\n/reset\nПока\n/exit\n",
             text=True, capture_output=True, cwd=ROOT, env=env, timeout=180,
         )
         assert proc.returncode == 0, proc.stderr
-        assert "неизвестная команда" not in proc.stderr, proc.stderr
         ref = ChatSession(
             loaded, tok, max_context=64, max_new_tokens=4,
             temperature=0, seed=7, device="cpu",
@@ -321,12 +320,10 @@ def test_cli_e2e():
         r1, _ = ref.ask("Привет")
         ref.reset()
         r2, _ = ref.ask("Пока")
-        ref.reset()
-        r3, _ = ref.ask("Ещё")
-        assert proc.stdout == r1 + "\n" + r2 + "\n" + r3 + "\n", (
-            repr(proc.stdout), repr(r1 + "\n" + r2 + "\n" + r3 + "\n")
+        assert proc.stdout == r1 + "\n" + r2 + "\n", (
+            repr(proc.stdout), repr(r1 + "\n" + r2 + "\n")
         )
-        assert proc.stderr.count("история очищена") >= 2
+        assert "история очищена" in proc.stderr
 
         # one-shot через --prompt
         proc2 = subprocess.run(
