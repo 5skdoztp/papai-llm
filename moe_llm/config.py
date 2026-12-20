@@ -35,7 +35,6 @@ class ModelConfig:
     num_attention_heads: int = 12
     num_key_value_heads: int = 2
     head_dim: int = 128
-    use_attention_bias: bool = True
     use_attention_output_gate: bool = True
 
     # -------- Gated DeltaNet (линейное внимание) --------
