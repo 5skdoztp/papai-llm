@@ -118,7 +118,7 @@ flowchart TD
     INP --> QKV["q: 12 × 128<br/>k: 12 × 128<br/>v: 12 × 128"]
     INP --> Z["z: 12 × 128"]
 
-    QKV --> CONV["Causal depthwise Conv1d<br/>kernel=4, groups=3072<br/>+ SiLU, без смешивания документов"]
+    QKV --> CONV["Causal depthwise Conv1d<br/>kernel=4, groups=4608<br/>+ SiLU, без смешивания документов"]
     CONV --> Q2["q̂, k̂, v̂"]
 
     X --> DTP["dt_proj: 1536 → 12 (+bias)"]
