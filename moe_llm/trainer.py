@@ -733,8 +733,7 @@ class Trainer:
                     f"step {self.step:>7}/{tc.max_steps}  loss {stats['loss']:.4f}  "
                     f"lr {lr:.2e}  tok/s {tps/1000:.1f}k  load_ent {ent:.3f}  "
                     f"drop {stats['drop']*100:.1f}%  "
-                    f"ce {stats['ce']:.4f}  aux {stats['aux']:.4f}  "
-                    f"mtp {stats['mtp']:.4f}  gn {stats['grad_norm']:.2f}{agc}"
+                    f"gn {stats['grad_norm']:.2f}{agc}"
                     f"{eng_s}{mem}",
                     flush=True,
                 )
