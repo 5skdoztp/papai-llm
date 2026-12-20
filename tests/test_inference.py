@@ -98,7 +98,18 @@ def main():
     finally:
         cfg.moe_capacity_factor = orig_cap
     assert torch.allclose(ev_out["ce"], nodrop["ce"], rtol=1e-5, atol=1e-6)
-    assert ev_out["loss"] >= ev_out["ce"], "aux-loss не добавлен к loss"
+    # по умолчанию aux-loss выключен (router_aux_loss_coef=0): loss == чистый CE
+    assert torch.allclose(ev_out["loss"], ev_out["ce"]), \
+        "aux-loss не должен добавляться при router_aux_loss_coef=0"
+    # при coef>0 aux считается и добавляется к loss (старый режим)
+    old_coef = cfg.router_aux_loss_coef
+    cfg.router_aux_loss_coef = 0.01
+    try:
+        with torch.no_grad():
+            ev_aux = mcap(ids, labels=ids, use_mtp=False)
+    finally:
+        cfg.router_aux_loss_coef = old_coef
+    assert ev_aux["loss"] > ev_aux["ce"], "aux-loss не добавлен при coef>0"
     print(f"OK: capacity-дроп только в train (train {drop_tr:.0%}, eval {drop_ev:.0%})")
 
     # причинность без capacity-дропа

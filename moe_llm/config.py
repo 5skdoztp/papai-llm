@@ -58,12 +58,10 @@ class ModelConfig:
     moe_intermediate_size: int = 256
     shared_intermediate_size: int = 512
     router_top_k: int = 8  # всегда == num_experts_per_tok
-    use_aux_loss_free_balance: bool = True
-    # Switch-style aux-loss на sigmoid-вероятностях: при дрейфе логитов в
-    # -15..-35 сигмоида насыщается, и его градиент фактически нулевой (в логе
-    # aux 0.0000). Оставляем как есть (совместимость/лог), балансировка
-    # нагрузки идёт bias-контроллером в пространстве логитов.
-    router_aux_loss_coef: float = 0.01
+    # Switch-style aux-loss на sigmoid-вероятностях отключён (0): при дрейфе
+    # логитов сигмоида насыщается, и его градиент фактически нулевой; балансировку
+    # тянет bias-контроллер. При >0 aux считается и добавляется к loss (старый режим).
+    router_aux_loss_coef: float = 0.0
     balance_update_rate: float = 0.05   # шаг контроллера разгрузки (bias, в логитах)
     balance_update_interval: int = 1    # DeepSeek-V3 обновляет bias каждый шаг;
                                         # при 20+ роутер успевал «схлопнуться»

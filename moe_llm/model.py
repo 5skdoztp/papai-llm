@@ -717,7 +717,7 @@ class MoEBlock(nn.Module):
         b = b - b.mean()
         self.router_bias = b  # буфер остаётся fp32 до первого обновления
 
-    def forward(self, x: Tensor) -> tuple[Tensor, dict]:
+    def forward(self, x: Tensor, need_aux: bool = True) -> tuple[Tensor, dict]:
         cfg = self.cfg
         B, T, H = x.shape
         n = B * T
@@ -749,9 +749,13 @@ class MoEBlock(nn.Module):
         # Switch-style aux-loss (градиент только по вероятностям роутера).
         # f_i — доля токенов, выбравших эксперта (hard, без градиента),
         # P_i — средняя вероятность эксперта. Минимум достигается при f_i*P_i = const.
-        f = load / k
-        probs = torch.sigmoid(logits)
-        aux_loss = (f * probs.mean(0)).sum() * cfg.num_experts
+        # При router_aux_loss_coef=0 (или в инференсе без labels) aux не нужен:
+        # не считаем sigmoid/softmax-часть.
+        aux_loss = None
+        if need_aux and cfg.router_aux_loss_coef > 0:
+            f = load / k
+            probs = torch.sigmoid(logits)
+            aux_loss = (f * probs.mean(0)).sum() * cfg.num_experts
 
         flat_ids = ids.reshape(-1)
         order = torch.argsort(flat_ids, stable=True)
@@ -1000,7 +1004,7 @@ class DecoderLayer(nn.Module):
         )
 
     def forward(self, x, positions, doc_ctx=None, position_limit=None,
-                cache=None):
+                cache=None, need_aux=True):
         # PLE добавляет QwenMoE.forward до вызова блока (у него свой вход —
         # n-граммная таблица), сам блок — обычные attention + MoE.
         h = self.input_norm(x)
@@ -1010,7 +1014,7 @@ class DecoderLayer(nn.Module):
         else:
             h = self.attn(h, doc_ctx, cache=cache, layer_id=self.layer_id)
         x = x + h
-        h, aux = self.moe(self.post_attn_norm(x))
+        h, aux = self.moe(self.post_attn_norm(x), need_aux=need_aux)
         return x + h, aux
 
 
@@ -1028,11 +1032,12 @@ class MTPHead(nn.Module):
         self.norm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
 
     def forward(self, x, shifted_emb, positions, doc_ctx=None,
-                position_limit=None):
+                position_limit=None, need_aux=True):
         fused = self.fuse(
             torch.cat((self.h_norm(x), self.e_norm(shifted_emb)), dim=-1)
         )
-        out, aux = self.layer(fused, positions, doc_ctx, position_limit)
+        out, aux = self.layer(fused, positions, doc_ctx, position_limit,
+                              need_aux=need_aux)
         return self.norm(out), aux
 
 
@@ -1223,6 +1228,9 @@ class QwenMoE(nn.Module):
         loads: list[Tensor] = []
         drops: list[Tensor] = []
         aux_losses: list[Tensor] = []
+        # aux-loss нужен только при обучении/eval с labels и coef>0; в инференсе
+        # (labels=None) не считаем sigmoid/softmax-часть в MoE-блоках.
+        need_aux = labels is not None and cfg.router_aux_loss_coef > 0
         for i, layer in enumerate(self.layers):
             # PLE считаем вне checkpoint-сегмента слоя и чекпоинтим отдельно:
             # иначе его активации живут весь recompute слоя и добавляются к
@@ -1235,10 +1243,12 @@ class QwenMoE(nn.Module):
                     ple_delta = layer.ple(x, ple_emb, doc_ctx,
                                           cache=cache, layer_id=i)
                 x = x + ple_delta
-            x, aux = layer(x, positions, doc_ctx, position_limit, cache=cache)
+            x, aux = layer(x, positions, doc_ctx, position_limit, cache=cache,
+                           need_aux=need_aux)
             loads.append(aux["load"])
             drops.append(aux["dropped"])
-            aux_losses.append(aux["aux_loss"])
+            if aux["aux_loss"] is not None:
+                aux_losses.append(aux["aux_loss"])
         hidden_main = self.norm(x)
         head_weight = (
             self.embed_tokens if cfg.tie_word_embeddings else self.lm_head
@@ -1270,10 +1280,11 @@ class QwenMoE(nn.Module):
             shifted = torch.roll(input_ids, shifts=-1, dims=1)
             for i, mtp in enumerate(self.mtp):
                 h, m_aux = mtp(x, self.embed_tokens(shifted), positions,
-                               doc_ctx, position_limit)
+                               doc_ctx, position_limit, need_aux=need_aux)
                 loads.append(m_aux["load"])
                 drops.append(m_aux["dropped"])
-                aux_losses.append(m_aux["aux_loss"])
+                if m_aux["aux_loss"] is not None:
+                    aux_losses.append(m_aux["aux_loss"])
                 shift2 = torch.roll(labels, shifts=-(i + 1), dims=1)
                 shift2[:, -(i + 1):] = -100
                 losses[f"mtp{i}"] = chunked_cross_entropy(h, head_weight, shift2)
