@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Собрать BPE-токенизатор с расширенным набором символов для кода и математики.
+
+Отличия от `tools/build_tokenizer_math.py`:
+  * сохранены все математические символы `MATH_SYMBOLS`;
+  * добавлены недостающие составные операторы популярных языков
+    (`CODE_SYMBOLS`);
+  * добавлены ключевые слова (`CODE_KEYWORDS`) как AddedToken с
+    `single_word=True`, чтобы `struct` не резал `my_struct`/`struct_ptr`;
+  * добавлены все буквы греческого алфавита (`GREEK_LETTERS`);
+  * добавлены токены отступов (`INDENT_TOKENS`).
+
+Токенизатор ещё не обучен и никуда не подключён. Проверить только списки:
+
+    .venv/bin/python tools/build_tokenizer_code.py --check
+
+Собрать позже (для кодового корпуса отступы нельзя схлопывать
+`normalize`-ом из `moe_llm.data` — нужен отдельный prepare):
+
+    .venv/bin/python tools/build_tokenizer_code.py \
+        --tokens 300000000 --out data/ru/bpe-64k-code.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(TOOLS))
+
+from tokenizers import AddedToken, Tokenizer, decoders, models, trainers  # noqa: E402
+from tokenizers.pre_tokenizers import ByteLevel, Digits, Sequence  # noqa: E402
+
+from moe_llm.data import SPECIALS  # noqa: E402
+from build_tokenizer_math import (  # noqa: E402
+    MATH_SYMBOLS,
+    _dedup,
+    _finalize_colliding_symbols,
+    interleaved_corpus,
+    mix_weights,
+)
+
+
+# ---------------------------------------------------------------------------
+# Дополнительные составные операторы (то, чего не было как одиночного токена)
+# ---------------------------------------------------------------------------
+CODE_SYMBOLS_MISSING = [
+    # compound assignments
+    "&=", "|=", "^=", "<<=", ">>=", "@=", "**=", "??=", "&&=", "||=", "..=",
+    "&^", "&^=",
+    # shifts / Java / JS / C++
+    ">>>", ">>>=", "->*",
+    # comments / quotes / Rust attributes / C preprocessor
+    "/*", "*/", "?:", "<!--", '"""', "'''", "#[", "#!",
+    "#include", "#define", "#ifdef", "#ifndef", "#else", "#elif", "#endif",
+    "#pragma", "#error",
+    # SQL
+    "<>",
+    # Shell
+    "$(", "<<<", ";;&", "&>", ">&", "|&", "2>&1", "$?", "$@", "$#", "$*",
+    # Haskell
+    ">>=", "<=<", "<$>", "<*>", "|>", "<|",
+]
+
+# Операторы, которые в bpe-64k-math сейчас одиночные за счёт BPE-мерджей,
+# а не AddedToken. Для нового токенизатора гарантируем их явно.
+CODE_SYMBOLS_GUARANTEED = [
+    "...", "..", "?.", "??", "##", "###", '""', "''", ".*", "${", ";;", "!!",
+]
+
+CODE_SYMBOLS = _dedup(CODE_SYMBOLS_MISSING + CODE_SYMBOLS_GUARANTEED)
+
+
+# ---------------------------------------------------------------------------
+# Ключевые слова, которые в bpe-64k-math были из 2-3 subword-токенов
+# ---------------------------------------------------------------------------
+CODE_KEYWORDS = [
+    "struct", "impl", "fn", "void",
+    "None", "True", "False",
+    "async", "await", "yield", "lambda", "range",
+    "printf", "console", "cout",
+    "package", "func",
+    "SELECT", "FROM", "WHERE",
+    # варианты SQL в нижнем регистре
+    "select", "from", "where",
+]
+
+
+# ---------------------------------------------------------------------------
+# Греческий алфавит: 24 заглавные + 24 строчные + конечная сигма + варианты
+# ---------------------------------------------------------------------------
+GREEK_UPPER = "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ"
+GREEK_LOWER = "αβγδεζηθικλμνξοπρστυφχψω"
+GREEK_FINAL_SIGMA = "ς"
+GREEK_MATH_VARIANTS = "ϑϒϖϕϰϱϵ"
+GREEK_LETTERS = _dedup(
+    list(GREEK_UPPER + GREEK_LOWER)
+    + [GREEK_FINAL_SIGMA]
+    + list(GREEK_MATH_VARIANTS)
+)
+
+
+# ---------------------------------------------------------------------------
+# Отступы: пробельные серии и перевод строки + частые отступы
+# ---------------------------------------------------------------------------
+INDENT_SPACES = [
+    "  ",          # 2
+    "    ",        # 4
+    "      ",      # 6
+    "        ",    # 8
+    "            ",  # 12
+    "                ",  # 16
+    "                        ",  # 24
+    "                                ",  # 32
+]
+INDENT_NEWLINE = [
+    "\n  ", "\n    ", "\n        ", "\n            ", "\n                ",
+]
+INDENT_TABS = ["\t\t", "\t\t\t\t", "\n\t", "\n\t\t"]
+INDENT_TOKENS = _dedup(INDENT_SPACES + INDENT_NEWLINE + INDENT_TABS)
+
+
+def _added_specs() -> list[tuple[str, bool]]:
+    """Пары (токен, single_word) для AddedToken без дублей."""
+    symbol_tokens = _dedup(
+        list(MATH_SYMBOLS) + CODE_SYMBOLS + GREEK_LETTERS + INDENT_TOKENS
+    )
+    alpha_set = set(ByteLevel.alphabet())
+    specs: list[tuple[str, bool]] = []
+    seen: set[str] = set()
+    for s in symbol_tokens:
+        # Latin-1 символы из ByteLevel-алфавита (¬ ° ± · × ÷) добавляются
+        # не как AddedToken, а как родные BPE-токены в _finalize_colliding_symbols.
+        if s in alpha_set and not s.isascii():
+            continue
+        if s not in seen:
+            seen.add(s)
+            specs.append((s, False))
+    for kw in CODE_KEYWORDS:
+        if kw not in seen:
+            seen.add(kw)
+            specs.append((kw, True))
+    return specs
+
+
+def check_token_lists() -> None:
+    """Проверки списков без обучения и без изменения файлов."""
+    assert len(GREEK_UPPER) == 24, len(GREEK_UPPER)
+    assert len(GREEK_LOWER) == 24, len(GREEK_LOWER)
+    assert len(set(GREEK_LETTERS)) == len(GREEK_LETTERS)
+
+    specs = _added_specs()
+    contents = [c for c, _ in specs]
+    assert len(contents) == len(set(contents)), "дубли в AddedToken"
+    for s in contents:
+        assert s, "пустой токен"
+        assert s not in SPECIALS, s
+    for kw in CODE_KEYWORDS:
+        assert kw.isidentifier(), repr(kw)
+        assert not any(ch.isspace() for ch in kw), repr(kw)
+
+    for op in [
+        "&=", "|=", "^=", "<<=", ">>=", "@=", "/*", "*/", ">>>", ">>>=",
+        "??=", "&&=", "||=", "**=", "..=", "&^", "#[", "#!", "<>", "?:",
+        "#include", "$(", "<<<", "2>&1", "<!--", '"""', "'''", "<$>",
+    ]:
+        assert op in CODE_SYMBOLS, op
+    for kw in ["struct", "impl", "fn", "void", "None", "True", "False",
+               "async", "await", "yield", "lambda", "range", "printf",
+               "console", "cout", "package", "func", "SELECT", "FROM", "WHERE"]:
+        assert kw in CODE_KEYWORDS, kw
+    for s in ["  ", "    ", "        ", "\n    ", "\n        ", "\t\t"]:
+        assert s in INDENT_TOKENS, repr(s)
+
+    print(f"ok: added_tokens={len(specs)}, "
+          f"math_symbols={len(MATH_SYMBOLS)}, code_symbols={len(CODE_SYMBOLS)}, "
+          f"keywords={len(CODE_KEYWORDS)}, greek={len(GREEK_LETTERS)}, "
+          f"indent={len(INDENT_TOKENS)}")
+
+
+def build_code_tokenizer(corpus, vocab_size: int, out_path: str,
+                         progress: bool = True) -> Tokenizer:
+    """Обучить новый BPE-токенизатор с math+code символами и проверить его."""
+    check_token_lists()
+
+    tok = Tokenizer(models.BPE(unk_token="<unk>", byte_fallback=True))
+    tok.pre_tokenizer = Sequence([
+        Digits(individual_digits=True),
+        ByteLevel(add_prefix_space=False),
+    ])
+    tok.decoder = decoders.ByteLevel()
+
+    alphabet = ByteLevel.alphabet()
+    alpha_set = set(alphabet)
+
+    symbol_tokens = _dedup(
+        list(MATH_SYMBOLS) + CODE_SYMBOLS + GREEK_LETTERS + INDENT_TOKENS
+    )
+    colliding = [s for s in symbol_tokens if s in alpha_set and not s.isascii()]
+    added_specs = _added_specs()
+
+    # Резервируем слоты и под AddedToken, и под коллидирующие Latin-1 символы.
+    reserve = len(added_specs) + len(colliding)
+    train_vocab = vocab_size - len(SPECIALS) - reserve
+    if train_vocab <= len(SPECIALS) + len(alphabet):
+        raise SystemExit("vocab_size слишком мал")
+
+    trainer = trainers.BpeTrainer(
+        vocab_size=train_vocab + len(SPECIALS),
+        special_tokens=SPECIALS,
+        initial_alphabet=alphabet,
+        show_progress=progress,
+        min_frequency=2,
+    )
+    tok.train_from_iterator(corpus, trainer=trainer)
+    tok.add_tokens([
+        AddedToken(s, special=False, normalized=False, single_word=is_kw)
+        for s, is_kw in added_specs
+    ])
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tok.save(str(out))
+    tok = _finalize_colliding_symbols(out, vocab_size, colliding)
+
+    size = tok.get_vocab_size()
+    if size > vocab_size:
+        raise SystemExit(f"vocab {size} > {vocab_size}")
+    for sp, want in zip(SPECIALS, range(len(SPECIALS))):
+        got = tok.token_to_id(sp)
+        if got != want:
+            raise SystemExit(f"спецтокен {sp}: id {got} != {want}")
+
+    bad = []
+    for s in _dedup(symbol_tokens + CODE_KEYWORDS + colliding):
+        ids = tok.encode(s, add_special_tokens=False).ids
+        if len(ids) != 1 or tok.decode(ids) != s:
+            bad.append((s, ids, tok.decode(ids)))
+    if bad:
+        raise SystemExit(f"токены не одиночные/не декодируются: {bad[:10]}")
+
+    vocab = tok.get_vocab()
+    if max(vocab.values()) >= 65536:
+        raise SystemExit(f"id токена >= 65536: {max(vocab.values())}")
+
+    return tok
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Собрать BPE-токенизатор с math+code символами.")
+    ap.add_argument("--check", action="store_true",
+                    help="только проверить списки токенов, не обучать")
+    ap.add_argument("--tokens", type=int, default=300_000_000,
+                    help="примерный объём выборки в токенах (символов/4)")
+    ap.add_argument("--vocab", type=int, default=65536)
+    ap.add_argument("--out", default="data/ru/bpe-64k-code.json")
+    ap.add_argument("--quality-threshold", type=float, default=0.5)
+    ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--no-progress", action="store_true")
+    args = ap.parse_args()
+
+    if args.check:
+        check_token_lists()
+        return 0
+
+    budget_chars = args.tokens * 4
+    stats: dict = {}
+    gen = interleaved_corpus(
+        budget_chars, qmin=args.quality_threshold, seed=args.seed, stats=stats)
+    tok = build_code_tokenizer(
+        gen, args.vocab, args.out, progress=not args.no_progress)
+
+    print(f"токенизатор сохранён: {args.out}")
+    print(f"vocab={tok.get_vocab_size()} (<= {args.vocab})")
+    total = sum(stats[n] for n in mix_weights()) or 1
+    for name in mix_weights():
+        chars = stats.get(name, 0)
+        print(f"  {name:12s} {chars/1e6:8.1f}M симв. "
+              f"({chars/total*100:5.1f}% факт / "
+              f"{mix_weights()[name]*100:5.1f}% цель)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
