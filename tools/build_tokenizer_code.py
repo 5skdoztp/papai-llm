@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Собрать BPE-токенизатор с расширенным набором символов для кода и математики.
+"""Собрать MorphBPE-токенизатор с расширенным набором символов для кода и математики.
 
 Отличия от `tools/build_tokenizer_math.py`:
+  * обучение идёт через MorphBPE (`tools/morphbpe.py`), а не обычный BPE:
+    merge-пары не пересекают границы морфем, инференс остаётся обычным BPE;
   * сохранены все математические символы `MATH_SYMBOLS`;
   * добавлены недостающие составные операторы популярных языков
     (`CODE_SYMBOLS`);
@@ -18,7 +20,12 @@
 `normalize`-ом из `moe_llm.data` — нужен отдельный prepare):
 
     .venv/bin/python tools/build_tokenizer_code.py \
-        --tokens 300000000 --out data/ru/bpe-64k-code.json
+        --tokens 300000000 --out data/ru/bpe-64k-code.json \
+        [--morph-lexicon path/to/morph.tsv]
+
+Если передан `--morph-lexicon`, морфемная сегментация берётся из TSV
+(`слово<TAB>морф1+морф2+...` или SIGMORPHON TSV); иначе используется
+встроенная эвристика по русским аффиксам.
 """
 
 from __future__ import annotations
@@ -32,8 +39,8 @@ TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(TOOLS))
 
-from tokenizers import AddedToken, Tokenizer, decoders, models, trainers  # noqa: E402
-from tokenizers.pre_tokenizers import ByteLevel, Digits, Sequence  # noqa: E402
+from tokenizers import AddedToken, Tokenizer  # noqa: E402
+from tokenizers.pre_tokenizers import ByteLevel  # noqa: E402
 
 from moe_llm.data import SPECIALS  # noqa: E402
 from build_tokenizer_math import (  # noqa: E402
@@ -43,6 +50,7 @@ from build_tokenizer_math import (  # noqa: E402
     interleaved_corpus,
     mix_weights,
 )
+from morphbpe import MorphBPE, RussianMorphSegmenter  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -183,16 +191,13 @@ def check_token_lists() -> None:
 
 
 def build_code_tokenizer(corpus, vocab_size: int, out_path: str,
-                         progress: bool = True) -> Tokenizer:
-    """Обучить новый BPE-токенизатор с math+code символами и проверить его."""
+                         progress: bool = True,
+                         segmenter: RussianMorphSegmenter | None = None,
+                         ) -> Tokenizer:
+    """Обучить новый MorphBPE-токенизатор с math+code символами и проверить его."""
     check_token_lists()
-
-    tok = Tokenizer(models.BPE(unk_token="<unk>", byte_fallback=True))
-    tok.pre_tokenizer = Sequence([
-        Digits(individual_digits=True),
-        ByteLevel(add_prefix_space=False),
-    ])
-    tok.decoder = decoders.ByteLevel()
+    if segmenter is None:
+        segmenter = RussianMorphSegmenter()
 
     alphabet = ByteLevel.alphabet()
     alpha_set = set(alphabet)
@@ -209,14 +214,15 @@ def build_code_tokenizer(corpus, vocab_size: int, out_path: str,
     if train_vocab <= len(SPECIALS) + len(alphabet):
         raise SystemExit("vocab_size слишком мал")
 
-    trainer = trainers.BpeTrainer(
+    morph = MorphBPE(
         vocab_size=train_vocab + len(SPECIALS),
-        special_tokens=SPECIALS,
+        specials=SPECIALS,
         initial_alphabet=alphabet,
-        show_progress=progress,
+        segmenter=segmenter,
         min_frequency=2,
+        show_progress=progress,
     )
-    tok.train_from_iterator(corpus, trainer=trainer)
+    tok = morph.train(corpus)
     tok.add_tokens([
         AddedToken(s, special=False, normalized=False, single_word=is_kw)
         for s, is_kw in added_specs
@@ -252,7 +258,7 @@ def build_code_tokenizer(corpus, vocab_size: int, out_path: str,
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Собрать BPE-токенизатор с math+code символами.")
+        description="Собрать MorphBPE-токенизатор с math+code символами.")
     ap.add_argument("--check", action="store_true",
                     help="только проверить списки токенов, не обучать")
     ap.add_argument("--tokens", type=int, default=300_000_000,
@@ -261,6 +267,10 @@ def main() -> int:
     ap.add_argument("--out", default="data/ru/bpe-64k-code.json")
     ap.add_argument("--quality-threshold", type=float, default=0.5)
     ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--morph-lexicon", default=None,
+                    help="TSV со словарной сегментацией (слово<TAB>морф1+...)")
+    ap.add_argument("--no-morph-heuristic", action="store_true",
+                    help="не использовать эвристику для слов вне словаря")
     ap.add_argument("--no-progress", action="store_true")
     args = ap.parse_args()
 
@@ -268,12 +278,20 @@ def main() -> int:
         check_token_lists()
         return 0
 
+    if args.morph_lexicon is None and args.no_morph_heuristic:
+        print("warning: без --morph-lexicon и без эвристики морфемной "
+              "сегментации не будет; обучение выродится в обычный BPE",
+              file=sys.stderr)
+    segmenter = RussianMorphSegmenter.from_file(
+        args.morph_lexicon, use_heuristic=not args.no_morph_heuristic)
+
     budget_chars = args.tokens * 4
     stats: dict = {}
     gen = interleaved_corpus(
         budget_chars, qmin=args.quality_threshold, seed=args.seed, stats=stats)
     tok = build_code_tokenizer(
-        gen, args.vocab, args.out, progress=not args.no_progress)
+        gen, args.vocab, args.out, progress=not args.no_progress,
+        segmenter=segmenter)
 
     print(f"токенизатор сохранён: {args.out}")
     print(f"vocab={tok.get_vocab_size()} (<= {args.vocab})")

@@ -168,8 +168,9 @@ moe_llm/
   inference.py — загрузка чекпоинта, сэмплирование, генерация, perplexity
   chat.py      — чат-сессия: история реплик, обрезка окна, стриминг
 tools/         — count_params.py (поиск конфигураций), build_tokenizer_math,
-                 build_mix/build_corpus, smoke, generate, chat, perplexity,
-                 infer_check
+                 build_tokenizer_code (планируемый MorphBPE для кода),
+                 morphbpe.py, build_mix/build_corpus, smoke, generate, chat,
+                 perplexity, infer_check
 train.py       — точка входа
 ARCHITECTURE.md — схема текущей архитектуры модели (Mermaid)
 ```
