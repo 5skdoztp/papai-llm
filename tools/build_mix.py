@@ -53,7 +53,7 @@ from moe_llm.data import (  # noqa: E402
     FW2_SNAPSHOT,
     HABR_DIR,
     WIKI_DIR,
-    load_tokenizer,
+    load_corpus_tokenizer,
     normalize,
     passes_filter,
 )
@@ -275,6 +275,9 @@ class SourceSpec:
     max_chars: int = 120_000
     dedup_by_text: bool = False
     state_name: str = ""
+    full_target: int = 0
+    part_index: int = 0
+    part_count: int = 1
 
 
 def load_state(path: Path) -> dict:
@@ -288,8 +291,10 @@ def load_state(path: Path) -> dict:
 
 def build_source(spec: SourceSpec, out_dir: Path, tok, eos: int,
                  args) -> dict:
-    out = out_dir / f"{spec.name}.bin"
-    state_path = out_dir / f"{spec.name}.state.json"
+    stem = (spec.name if spec.part_count <= 1
+            else f"{spec.name}.part{spec.part_index}")
+    out = out_dir / f"{stem}.bin"
+    state_path = out_dir / f"{stem}.state.json"
     state = load_state(state_path)
     done = set(state.get("files_done", []))
 
@@ -303,6 +308,8 @@ def build_source(spec: SourceSpec, out_dir: Path, tok, eos: int,
 
     files = list(spec.files)
     random.Random(args.seed).shuffle(files)
+    if spec.part_count > 1:
+        files = files[spec.part_index:: spec.part_count]
     if args.limit_files:
         files = files[: args.limit_files]
 
@@ -380,6 +387,117 @@ def build_source(spec: SourceSpec, out_dir: Path, tok, eos: int,
     return state
 
 
+def _split_target(total: int, n: int, i: int) -> int:
+    return total // n + (1 if i < total % n else 0)
+
+
+def _count_eos_range(path: Path, start: int, end: int) -> int:
+    """Посчитать EOS (uint16 == 2) в байтовом диапазоне [start, end)."""
+    total = 0
+    with open(path, "rb") as f:
+        f.seek(start)
+        left = end - start
+        while left > 0:
+            buf = f.read(min(64 << 20, left))
+            if not buf:
+                break
+            if len(buf) % 2:
+                buf = buf[:-1]
+            total += int((np.frombuffer(buf, dtype=np.uint16) == 2).sum())
+            left -= len(buf)
+    return total
+
+
+def _trim_to_eos(path: Path, target_tokens: int) -> tuple[int, int]:
+    """Обрезать .bin до <= target_tokens так, чтобы последний токен был EOS.
+
+    Возвращает (новое число токенов, удалённое число документов).
+    """
+    old_bytes = path.stat().st_size
+    old_tokens = old_bytes // 2
+    if old_tokens <= target_tokens:
+        return old_tokens, 0
+    limit = target_tokens * 2
+    new_bytes = 0
+    with open(path, "r+b") as f:
+        pos = limit
+        while pos > 0:
+            start = max(0, pos - (2 << 20))
+            f.seek(start)
+            buf = f.read(pos - start)
+            a = np.frombuffer(buf, dtype=np.uint16)
+            idx = np.nonzero(a == 2)[0]
+            if idx.size:
+                new_bytes = start + (int(idx[-1]) + 1) * 2
+                break
+            pos = start
+        removed_docs = _count_eos_range(path, new_bytes, old_bytes)
+        f.truncate(new_bytes)
+    return new_bytes // 2, removed_docs
+
+
+def merge_parts(specs: list[SourceSpec], wanted, out_dir: Path,
+                args) -> dict:
+    """Склеить part-шарды в обычные <source>.bin + state.json.
+
+    Каждый part собирался отдельным процессом на своей доле файлов с тем же
+    seed/токенизатором. Склейка идёт в порядке индексов part; при переборе
+    цели (например, librusec обрабатывает файлы целиком) хвост режется по
+    границе EOS до full_target.
+    """
+    results = {}
+    for spec in specs:
+        if wanted and spec.name not in wanted and not (
+                spec.name.startswith("taiga_") and "taiga" in wanted):
+            continue
+        if args.part_count == 1:
+            out = out_dir / f"{spec.name}.bin"
+            if not out.is_file() or out.stat().st_size == 0:
+                raise SystemExit(f"[{spec.name}] нет {out.name}")
+            st = load_state(out_dir / f"{spec.name}.state.json")
+            results[spec.name] = {
+                "tokens": int(st.get("tokens", out.stat().st_size // 2)),
+                "docs": int(st.get("docs", 0)),
+            }
+            print(f"[{spec.name}] одна часть: "
+                  f"{human(results[spec.name]['tokens'])} ток.", flush=True)
+            continue
+        parts = [out_dir / f"{spec.name}.part{i}.bin"
+                 for i in range(args.part_count)]
+        missing = [p.name for p in parts
+                   if not p.is_file() or p.stat().st_size == 0]
+        if missing:
+            raise SystemExit(f"[{spec.name}] нет part-шардов: {missing}")
+        docs = 0
+        files_done: set[str] = set()
+        for i in range(args.part_count):
+            st = load_state(
+                out_dir / f"{spec.name}.part{i}.state.json")
+            docs += int(st.get("docs", 0))
+            files_done.update(st.get("files_done", []))
+        out = out_dir / f"{spec.name}.bin"
+        tmp = out.with_suffix(".bin.tmp")
+        with open(tmp, "wb") as dst:
+            for p in parts:
+                with open(p, "rb") as src:
+                    shutil.copyfileobj(src, dst, length=64 << 20)
+        tokens, removed_docs = _trim_to_eos(tmp, spec.full_target)
+        docs -= removed_docs
+        os.replace(tmp, out)
+        atomic_json(out_dir / f"{spec.name}.state.json", {
+            "tokens": tokens,
+            "bytes": out.stat().st_size,
+            "docs": docs,
+            "files_done": sorted(files_done),
+        })
+        for p in parts:
+            p.unlink()
+        results[spec.name] = {"tokens": tokens, "docs": docs}
+        print(f"[{spec.name}] склеено из {args.part_count} частей: "
+              f"{human(tokens)} ток., {docs} док.", flush=True)
+    return results
+
+
 def combine(shards: list[Path], final: Path, meta: dict) -> None:
     final.parent.mkdir(parents=True, exist_ok=True)
     tmp = final.with_suffix(final.suffix + ".tmp")
@@ -421,10 +539,21 @@ def main() -> int:
     ap.add_argument("--only", default=None,
                     help="через запятую: fw2,librusec,taiga,wiki,habr")
     ap.add_argument("--no-final", action="store_true")
+    ap.add_argument("--no-meta", action="store_true",
+                    help="не писать out-dir/meta.json (для параллельных --only)")
     ap.add_argument("--skip-errors", action="store_true",
                     help="пропускать битые/недокачанные файлы")
     ap.add_argument("--force", action="store_true",
                     help="удалить старые шарды/state в out-dir")
+    ap.add_argument("--part-index", type=int, default=None,
+                    help="индекс части (0..part-count-1) для параллельной сборки")
+    ap.add_argument("--part-count", type=int, default=1,
+                    help="число параллельных частей источника")
+    ap.add_argument("--part-full", default="",
+                    help="через запятую источники, части которых читают файлы "
+                         "целиком (без ранней остановки по цели)")
+    ap.add_argument("--merge-parts", action="store_true",
+                    help="склеить <source>.part*.bin в <source>.bin")
     args = ap.parse_args()
 
     out_dir = args.out_dir
@@ -432,7 +561,7 @@ def main() -> int:
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    tok = load_tokenizer(args.tokenizer)
+    tok = load_corpus_tokenizer(args.tokenizer)
     eos = tok.token_to_id("</s>")
     assert eos is not None
 
@@ -473,6 +602,24 @@ def main() -> int:
     ]
 
     wanted = None if not args.only else {x.strip() for x in args.only.split(",")}
+    for spec in specs:
+        spec.full_target = spec.target
+    if args.merge_parts:
+        merge_parts(specs, wanted, out_dir, args)
+        return 0
+    if args.part_count < 1:
+        raise SystemExit("--part-count должен быть >= 1")
+    if args.part_count > 1:
+        if args.part_index is None or not (
+                0 <= args.part_index < args.part_count):
+            raise SystemExit("нужен --part-index в диапазоне 0..part-count-1")
+        full = {x.strip() for x in args.part_full.split(",") if x.strip()}
+        for spec in specs:
+            spec.part_index = args.part_index
+            spec.part_count = args.part_count
+            if spec.name not in full:
+                spec.target = _split_target(
+                    spec.full_target, args.part_count, args.part_index)
     results = {}
     for spec in specs:
         if wanted and spec.name not in wanted and not (
@@ -507,7 +654,8 @@ def main() -> int:
         ],
         "fw2_share": fw2_tokens / total_tokens if total_tokens else 0.0,
     }
-    atomic_json(out_dir / "meta.json", meta)
+    if not args.no_meta:
+        atomic_json(out_dir / "meta.json", meta)
     print("итог по источникам:", flush=True)
     for name, r in results.items():
         print(f"  {name:12s} {human(r['tokens']):>8s}  {r['docs']} док.",

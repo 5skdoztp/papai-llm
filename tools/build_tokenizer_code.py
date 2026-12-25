@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Собрать MorphBPE-токенизатор с расширенным набором символов для кода и математики.
+"""Собрать code-aware BPE-токенизатор с расширенным набором символов.
+
+По умолчанию обучение идёт обычным byte-level BPE (MorphBPE отключён).
+Для воспроизводимости старых экспериментов можно явно включить MorphBPE
+флагом `--morph`: тогда merge-пары не пересекают границы русских морфем
+(`tools/morphbpe.py`), а инференс всё равно остаётся обычным BPE.
 
 Отличия от `tools/build_tokenizer_math.py`:
-  * обучение идёт через MorphBPE (`tools/morphbpe.py`), а не обычный BPE:
-    merge-пары не пересекают границы морфем, инференс остаётся обычным BPE;
+  * морфемные границы по умолчанию не используются (обычный BPE);
   * сохранены все математические символы `MATH_SYMBOLS`;
   * добавлены недостающие составные операторы популярных языков
     (`CODE_SYMBOLS`);
@@ -20,9 +24,9 @@
 `normalize`-ом из `moe_llm.data` — нужен отдельный prepare):
 
     .venv/bin/python tools/build_tokenizer_code.py \
-        --tokens 300000000 --out data/ru/bpe-64k-code.json \
-        [--morph-lexicon path/to/morph.tsv]
+        --tokens 300000000 --out data/ru/bpe-64k-code.json
 
+Для MorphBPE-режима: `--morph [--morph-lexicon path/to/morph.tsv]`.
 Если передан `--morph-lexicon`, морфемная сегментация берётся из TSV
 (`слово<TAB>морф1+морф2+...` или SIGMORPHON TSV); иначе используется
 встроенная эвристика по русским аффиксам.
@@ -31,6 +35,7 @@
 from __future__ import annotations
 
 import argparse
+import random
 import sys
 from pathlib import Path
 
@@ -39,8 +44,8 @@ TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(TOOLS))
 
-from tokenizers import AddedToken, Tokenizer  # noqa: E402
-from tokenizers.pre_tokenizers import ByteLevel  # noqa: E402
+from tokenizers import AddedToken, Tokenizer, decoders, models, trainers  # noqa: E402
+from tokenizers.pre_tokenizers import ByteLevel, Digits, Sequence  # noqa: E402
 
 from moe_llm.data import SPECIALS  # noqa: E402
 from build_tokenizer_math import (  # noqa: E402
@@ -49,6 +54,14 @@ from build_tokenizer_math import (  # noqa: E402
     _finalize_colliding_symbols,
     interleaved_corpus,
     mix_weights,
+)
+from code_corpus import (  # noqa: E402
+    TARGET_CODE_TOKENS,
+    TARGET_ENWIKI_TOKENS,
+    TARGET_RU_TOKENS,
+    iter_enwiki_budget,
+    iter_weighted_code,
+    lang_weights,
 )
 from morphbpe import MorphBPE, RussianMorphSegmenter  # noqa: E402
 
@@ -193,11 +206,10 @@ def check_token_lists() -> None:
 def build_code_tokenizer(corpus, vocab_size: int, out_path: str,
                          progress: bool = True,
                          segmenter: RussianMorphSegmenter | None = None,
+                         use_morph: bool = False,
                          ) -> Tokenizer:
-    """Обучить новый MorphBPE-токенизатор с math+code символами и проверить его."""
+    """Обучить code-aware BPE (по умолчанию без MorphBPE) и проверить его."""
     check_token_lists()
-    if segmenter is None:
-        segmenter = RussianMorphSegmenter()
 
     alphabet = ByteLevel.alphabet()
     alpha_set = set(alphabet)
@@ -214,15 +226,34 @@ def build_code_tokenizer(corpus, vocab_size: int, out_path: str,
     if train_vocab <= len(SPECIALS) + len(alphabet):
         raise SystemExit("vocab_size слишком мал")
 
-    morph = MorphBPE(
-        vocab_size=train_vocab + len(SPECIALS),
-        specials=SPECIALS,
-        initial_alphabet=alphabet,
-        segmenter=segmenter,
-        min_frequency=2,
-        show_progress=progress,
-    )
-    tok = morph.train(corpus)
+    if use_morph:
+        if segmenter is None:
+            segmenter = RussianMorphSegmenter()
+        morph = MorphBPE(
+            vocab_size=train_vocab + len(SPECIALS),
+            specials=SPECIALS,
+            initial_alphabet=alphabet,
+            segmenter=segmenter,
+            min_frequency=2,
+            show_progress=progress,
+        )
+        tok = morph.train(corpus)
+    else:
+        tok = Tokenizer(models.BPE(unk_token="<unk>", byte_fallback=True))
+        tok.pre_tokenizer = Sequence([
+            Digits(individual_digits=True),
+            ByteLevel(add_prefix_space=False),
+        ])
+        tok.decoder = decoders.ByteLevel()
+        trainer = trainers.BpeTrainer(
+            vocab_size=train_vocab + len(SPECIALS),
+            special_tokens=SPECIALS,
+            initial_alphabet=alphabet,
+            min_frequency=2,
+            show_progress=progress,
+        )
+        tok.train_from_iterator(corpus, trainer=trainer)
+
     tok.add_tokens([
         AddedToken(s, special=False, normalized=False, single_word=is_kw)
         for s, is_kw in added_specs
@@ -256,21 +287,86 @@ def build_code_tokenizer(corpus, vocab_size: int, out_path: str,
     return tok
 
 
+
+
+# Группы обучающей смеси токенизатора: те же доли, что и в итоговом корпусе
+# (RU ~11B, code ~5B, en-wiki ~1B). Байт/токен нужен только для пересчёта
+# бюджета символов при сэмплировании.
+MIX_GROUPS = ("ru", "code", "enwiki")
+MIX_TOKENS = {
+    "ru": TARGET_RU_TOKENS,
+    "code": TARGET_CODE_TOKENS,
+    "enwiki": TARGET_ENWIKI_TOKENS,
+}
+# Замерено на held-out сэмплах новой code-aware токенизацией (символов/токен):
+# RU 4.23, code (по нормированным долям языков) 2.73, en-wiki 3.28.
+CHARS_PER_TOKEN = {"ru": 4.23, "code": 2.73, "enwiki": 3.28}
+
+
+def mixed_tokenizer_corpus(budget_tokens: int, qmin: float = 0.5,
+                           seed: int = 1234,
+                           stats: dict | None = None):
+    """Интерливинг RU (trainmix) + code (по языкам) + en-wiki по долям."""
+    total_w = sum(MIX_TOKENS.values())
+    tok_targets = {
+        name: budget_tokens * MIX_TOKENS[name] / total_w
+        for name in MIX_GROUPS
+    }
+    char_budgets = {
+        name: int(tok_targets[name] * CHARS_PER_TOKEN[name])
+        for name in MIX_GROUPS
+    }
+    ru_stats: dict = {}
+    code_stats: dict = {}
+    wiki_stats: dict = {}
+    gen_map = {
+        "ru": interleaved_corpus(
+            char_budgets["ru"], qmin=qmin, seed=seed, stats=ru_stats),
+        "code": iter_weighted_code(
+            char_budgets["code"], split="train", seed=seed + 100,
+            stats=code_stats),
+        "enwiki": iter_enwiki_budget(
+            char_budgets["enwiki"], split="train", seed=seed + 200,
+            stats=wiki_stats),
+    }
+    active = dict(gen_map)
+    rng = random.Random(seed + 17)
+    weights = {name: MIX_TOKENS[name] / total_w for name in MIX_GROUPS}
+    while active:
+        name = rng.choices(list(active), [weights[n] for n in active])[0]
+        try:
+            doc = next(active[name])
+        except StopIteration:
+            del active[name]
+            continue
+        if stats is not None:
+            stats[name] = stats.get(name, 0) + len(doc)
+        yield doc
+    if stats is not None:
+        stats["ru_sources"] = ru_stats
+        stats["code_langs"] = code_stats
+        stats["enwiki_chars"] = wiki_stats.get("enwiki_chars", 0)
+        stats["_char_targets"] = char_budgets
+        stats["_token_targets"] = tok_targets
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Собрать MorphBPE-токенизатор с math+code символами.")
+        description="Собрать code-aware BPE-токенизатор (math+code символы).")
     ap.add_argument("--check", action="store_true",
                     help="только проверить списки токенов, не обучать")
-    ap.add_argument("--tokens", type=int, default=300_000_000,
-                    help="примерный объём выборки в токенах (символов/4)")
+    ap.add_argument("--tokens", type=int, default=500_000_000,
+                    help="примерный объём выборки в токенах (RU+code+enwiki)")
     ap.add_argument("--vocab", type=int, default=65536)
     ap.add_argument("--out", default="data/ru/bpe-64k-code.json")
     ap.add_argument("--quality-threshold", type=float, default=0.5)
     ap.add_argument("--seed", type=int, default=1234)
+    ap.add_argument("--morph", action="store_true",
+                    help="включить MorphBPE (по умолчанию обычный BPE без морфов)")
     ap.add_argument("--morph-lexicon", default=None,
-                    help="TSV со словарной сегментацией (слово<TAB>морф1+...)")
+                    help="TSV со словарной сегментацией (только с --morph)")
     ap.add_argument("--no-morph-heuristic", action="store_true",
-                    help="не использовать эвристику для слов вне словаря")
+                    help="не использовать эвристику для слов вне словаря (--morph)")
     ap.add_argument("--no-progress", action="store_true")
     args = ap.parse_args()
 
@@ -278,29 +374,55 @@ def main() -> int:
         check_token_lists()
         return 0
 
-    if args.morph_lexicon is None and args.no_morph_heuristic:
-        print("warning: без --morph-lexicon и без эвристики морфемной "
-              "сегментации не будет; обучение выродится в обычный BPE",
-              file=sys.stderr)
-    segmenter = RussianMorphSegmenter.from_file(
-        args.morph_lexicon, use_heuristic=not args.no_morph_heuristic)
+    segmenter = None
+    if args.morph:
+        if args.morph_lexicon is None and args.no_morph_heuristic:
+            print("warning: без --morph-lexicon и без эвристики морфемной "
+                  "сегментации не будет; обучение выродится в обычный BPE",
+                  file=sys.stderr)
+        segmenter = RussianMorphSegmenter.from_file(
+            args.morph_lexicon, use_heuristic=not args.no_morph_heuristic)
+    else:
+        if args.morph_lexicon is not None or args.no_morph_heuristic:
+            print("warning: --morph-lexicon/--no-morph-heuristic игнорируются "
+                  "без --morph", file=sys.stderr)
 
-    budget_chars = args.tokens * 4
     stats: dict = {}
-    gen = interleaved_corpus(
-        budget_chars, qmin=args.quality_threshold, seed=args.seed, stats=stats)
+    gen = mixed_tokenizer_corpus(
+        args.tokens, qmin=args.quality_threshold, seed=args.seed, stats=stats)
     tok = build_code_tokenizer(
         gen, args.vocab, args.out, progress=not args.no_progress,
-        segmenter=segmenter)
+        segmenter=segmenter, use_morph=args.morph)
 
     print(f"токенизатор сохранён: {args.out}")
-    print(f"vocab={tok.get_vocab_size()} (<= {args.vocab})")
-    total = sum(stats[n] for n in mix_weights()) or 1
-    for name in mix_weights():
+    print(f"vocab={tok.get_vocab_size()} (<= {args.vocab}), "
+          f"morph={'on' if args.morph else 'off'}")
+    tg = stats.get("_token_targets", {})
+    total_chars = sum(stats.get(n, 0) for n in MIX_GROUPS) or 1
+    total_tokens = sum(MIX_TOKENS.values()) or 1
+    est_tokens = {name: stats.get(name, 0) / CHARS_PER_TOKEN[name]
+                  for name in MIX_GROUPS}
+    est_total = sum(est_tokens.values()) or 1
+    for name in MIX_GROUPS:
         chars = stats.get(name, 0)
-        print(f"  {name:12s} {chars/1e6:8.1f}M симв. "
-              f"({chars/total*100:5.1f}% факт / "
-              f"{mix_weights()[name]*100:5.1f}% цель)")
+        print(f"  {name:8s} {chars/1e6:8.1f}M симв. "
+              f"({chars/total_chars*100:5.1f}% факт / "
+              f"{MIX_TOKENS[name]/total_tokens*100:5.1f}% цель, "
+              f"~{est_tokens[name]/est_total*100:5.1f}% ток. ~"
+              f"{est_tokens[name]/1e6:.1f}M)")
+    ru_stats = stats.get("ru_sources", {})
+    ru_total = sum(ru_stats.get(n, 0) for n in mix_weights()) or 1
+    for name, w in mix_weights().items():
+        chars = ru_stats.get(name, 0)
+        print(f"    ru/{name:11s} {chars/1e6:8.1f}M симв. "
+              f"({chars/ru_total*100:5.1f}% / {w*100:5.1f}%)")
+    code_stats = stats.get("code_langs", {})
+    code_total = sum(code_stats.get(n, 0) for n in lang_weights()) or 1
+    for name, w in lang_weights().items():
+        chars = code_stats.get(name, 0)
+        print(f"    code/{name:10s} {chars/1e6:8.1f}M симв. "
+              f"({chars/code_total*100:5.1f}% / {w*100:5.1f}%)")
+    print(f"  enwiki   {stats.get('enwiki_chars', 0)/1e6:8.1f}M симв.")
     return 0
 
 

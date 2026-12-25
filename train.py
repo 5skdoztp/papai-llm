@@ -55,6 +55,8 @@ def main():
                          "(нужно после смены ema_decay)")
     ap.add_argument("--train-manifest", default=None)
     ap.add_argument("--eval-manifest", default=None)
+    ap.add_argument("--eval-manifests", default=None,
+                    help="несколько eval: name=path,name=path (RU, code, enwiki)")
     ap.add_argument("--output-dir", default=None)
     args = ap.parse_args()
 
@@ -92,6 +94,13 @@ def main():
         tc.train_manifest = args.train_manifest
     if args.eval_manifest:
         tc.eval_manifest = args.eval_manifest
+    if args.eval_manifests:
+        tc.eval_manifests = {}
+        for item in args.eval_manifests.split(","):
+            if "=" not in item:
+                raise SystemExit("--eval-manifests: ожидается name=path,...")
+            name, path = item.split("=", 1)
+            tc.eval_manifests[name.strip()] = path.strip()
     if args.output_dir:
         tc.output_dir = args.output_dir
 

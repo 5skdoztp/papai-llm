@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
 
-from moe_llm.data import load_tokenizer, normalize, passes_filter  # noqa: E402
+from moe_llm.data import load_corpus_tokenizer, normalize, passes_filter  # noqa: E402
 
 FW2_ROOT = (
     "data/huggingface/hub/datasets--epfml--FineWeb2-HQ/snapshots/"
@@ -65,7 +65,7 @@ def main():
     chosen = [files[order[j]] for j in idxs]
     print("файлы:", [Path(f).name for f in chosen])
 
-    tok = load_tokenizer(args.tokenizer)
+    tok = load_corpus_tokenizer(args.tokenizer)
     eos = tok.token_to_id("</s>")
     per_file = max(args.chunk, args.tokens // n)
     streams = []

@@ -30,7 +30,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from moe_llm.data import load_tokenizer, normalize, passes_filter  # noqa: E402
+from moe_llm.data import load_corpus_tokenizer, normalize, passes_filter  # noqa: E402
 
 JSONL_DEFAULT = Path("data/raw/math_synth/math_synth.jsonl")
 OUT_DIR_DEFAULT = Path("data/corpus/mix-math")
@@ -185,7 +185,7 @@ def main() -> int:
               f"все уже в корпусе")
         return 0
 
-    tok = load_tokenizer(args.tokenizer)
+    tok = load_corpus_tokenizer(args.tokenizer)
     eos = tok.token_to_id("</s>")
     assert eos is not None
     part_name = next_part_name(parts, args.name)
@@ -237,9 +237,13 @@ def main() -> int:
     written = dict(meta.get("written", {}))
     written[args.name] = total_math_tokens
     fw2_tokens = int(written.get("fw2", 0))
+    group_tokens = dict(meta.get("group_tokens", {}))
+    if group_tokens:
+        group_tokens[args.name] = total_math_tokens
     meta.update({
         "tokens": new_tokens,
         "written": written,
+        "group_tokens": group_tokens,
         "target": int(meta.get("target", 0)) + info["tokens"],
         "shards": shards,
         "parts": parts,

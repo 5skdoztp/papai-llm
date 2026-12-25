@@ -164,6 +164,25 @@ def load_tokenizer(path: str) -> Tokenizer:
     return tok
 
 
+def load_corpus_tokenizer(path: str) -> Tokenizer:
+    """Токенизатор для сборки корпусов: спецтокены не перехватывают текст.
+
+    В обычном `tokenizers` записи `special=True` из added_tokens совпадают с
+    буквальными `<s>`/`</s>`/`<pad>`/`<unk>` в тексте даже при
+    `add_special_tokens=False`, из-за чего код с такими строками теряет байты
+    и может получить лишний EOS. Для корпусов убираем только special-записи
+    из added_tokens, оставляя их id в vocab (EOS добавляется явно). Декодер и
+    обычные added-токены (операторы/ключевые слова/отступы) сохраняются.
+    """
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    raw["added_tokens"] = [
+        a for a in raw.get("added_tokens", []) if not a.get("special", False)
+    ]
+    tok = Tokenizer.from_str(json.dumps(raw, ensure_ascii=False))
+    tok.decoder = decoders.ByteLevel()
+    return tok
+
+
 # ---------- сборка токенизированного корпуса ----------
 def tokenize_corpus(tok: Tokenizer, sources: list[SourceSpec], out_prefix: str,
                     target_tokens: int, seed: int = 0,

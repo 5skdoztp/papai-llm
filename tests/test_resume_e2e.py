@@ -42,13 +42,11 @@ def tiny_model_dict() -> dict:
     ))
 
 
-def write_cfg(path: Path, model: dict, td: Path, steps: int) -> None:
-    cfg = {
-        "model": model,
-        "train": {
+def write_cfg(path: Path, model: dict, td: Path, steps: int,
+              eval_manifests: dict | None = None) -> None:
+    train = {
             "output_dir": str(td / "run"),
             "train_manifest": str(td / "train.bin"),
-            "eval_manifest": str(td / "eval.bin"),
             "seq_len": 32,
             "eval_seq_len": 32,
             "micro_batch_seqs": 1,
@@ -65,8 +63,12 @@ def write_cfg(path: Path, model: dict, td: Path, steps: int) -> None:
             "dtype": "float32",
             "gradient_checkpointing": False,
             "torch_compile": False,
-        },
     }
+    if eval_manifests:
+        train["eval_manifests"] = eval_manifests
+    else:
+        train["eval_manifest"] = str(td / "eval.bin")
+    cfg = {"model": model, "train": train}
     path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
 
 
@@ -89,6 +91,7 @@ def main():
         td = Path(d)
         rng.integers(4, 512, size=20_000, dtype=np.uint16).tofile(td / "train.bin")
         rng.integers(4, 512, size=4_000, dtype=np.uint16).tofile(td / "eval.bin")
+        rng.integers(4, 512, size=4_000, dtype=np.uint16).tofile(td / "eval_code.bin")
 
         # 1) запуск с готовым STOP: сохраняет step-1 и выходит
         (td / "run").mkdir()
@@ -105,13 +108,20 @@ def main():
 
         # 2) resume: должен продолжить с шага 2, а не с нуля
         (td / "run" / "STOP").unlink()
-        write_cfg(td / "cfg2.json", tiny_model_dict(), td, steps=4)
+        write_cfg(td / "cfg2.json", tiny_model_dict(), td, steps=4,
+                  eval_manifests={
+                      "ru": str(td / "eval.bin"),
+                      "code": str(td / "eval_code.bin"),
+                  })
         out2 = run(td / "cfg2.json")
         assert "resumed from" in out2, "resume не сработал"
         assert "step       2/" in out2, "обучение не продолжилось с шага 2"
+        assert "eval loss" in out2 and "[ru " in out2 and "code " in out2, \
+            "multi-eval не вывел per-corpus CE"
         assert (td / "run" / "step-4" / "model.pt").is_file()
         assert not (td / "run" / "step-1").exists(), "ротация не сработала"
         print("OK: --resume продолжил с сохранённого шага")
+        print("OK: multi-eval (ru + code) выводит per-corpus CE")
 
     print("ALL OK: resume/STOP end-to-end")
 

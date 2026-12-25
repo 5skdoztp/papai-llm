@@ -234,6 +234,10 @@ class TrainConfig:
     # поэтому он НЕ held-out. heldout_fw2-math.bin — файлы FineWeb2 после
     # отсечки train (та же выборка файлов), перетокенизированные math-токенизатором.
     eval_manifest: str = "data/ru/heldout_fw2-math.bin"
+    # Несколько held-out корпусов: {"ru": path, "code": path, "enwiki": path}.
+    # Если задано, Trainer оценивает каждый и пишет per-corpus CE; иначе
+    # используется одиночный eval_manifest (обратная совместимость).
+    eval_manifests: dict[str, str] = field(default_factory=dict)
 
     # размеры батча (в токенах): seq_len * accum = токенов на шаг оптимизатора
     # 131072 токена/шаг: seq 8192 x accum 16 (эффективный батч сохранён;

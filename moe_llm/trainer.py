@@ -448,10 +448,15 @@ class Trainer:
 
         self.train_ds = MmapDataset(tc.train_manifest, tc.seq_len)
         self.rng = random.Random(tc.seed)
-        self.eval_ds = (
-            MmapDataset(tc.eval_manifest, tc.eval_seq_len)
-            if tc.eval_manifest and Path(tc.eval_manifest).exists() else None
-        )
+        self.eval_sets: dict[str, MmapDataset] = {}
+        if tc.eval_manifests:
+            for name, path in tc.eval_manifests.items():
+                if path and Path(path).exists():
+                    self.eval_sets[name] = MmapDataset(path, tc.eval_seq_len)
+        elif tc.eval_manifest and Path(tc.eval_manifest).exists():
+            self.eval_sets["eval"] = MmapDataset(tc.eval_manifest, tc.eval_seq_len)
+        # legacy-поле: первый eval-набор (используется старым кодом/тестами)
+        self.eval_ds = next(iter(self.eval_sets.values()), None)
         # PLE: hash+gather на CPU в отдельном потоке, пока GPU считает
         # предыдущий микробатч. pin_memory включается только для CUDA.
         self._ple_prefetcher = (
@@ -645,21 +650,30 @@ class Trainer:
 
     # ---- eval ----
     @torch.no_grad()
-    def evaluate(self) -> float:
-        if self.eval_ds is None:
-            return float("nan")
+    def evaluate_sets(self) -> dict[str, float]:
+        if not self.eval_sets:
+            return {}
         self.model.eval()
-        losses = []
-        ev_rng = random.Random(42)
-        for _ in range(self.tc.eval_batches):
-            x, y = self.eval_ds.random_block(ev_rng)
-            x = torch.from_numpy(x).unsqueeze(0).to(self.device)
-            y = torch.from_numpy(y).unsqueeze(0).to(self.device)
-            with torch.autocast(self.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
-                out = self.model(x, labels=y, use_mtp=False)
-            # чистый CE без aux/MTP: eval не должен зависеть от router_aux_loss_coef
-            losses.append(out["ce"].item())
-        return sum(losses) / len(losses)
+        results: dict[str, float] = {}
+        for name, ds in self.eval_sets.items():
+            losses = []
+            ev_rng = random.Random(42)
+            for _ in range(self.tc.eval_batches):
+                x, y = ds.random_block(ev_rng)
+                x = torch.from_numpy(x).unsqueeze(0).to(self.device)
+                y = torch.from_numpy(y).unsqueeze(0).to(self.device)
+                with torch.autocast(self.device.type, dtype=self.dtype, enabled=self.dtype != torch.float32):
+                    out = self.model(x, labels=y, use_mtp=False)
+                # чистый CE без aux/MTP: eval не должен зависеть от router_aux_loss_coef
+                losses.append(out["ce"].item())
+            results[name] = sum(losses) / len(losses)
+        return results
+
+    def evaluate(self) -> float:
+        res = self.evaluate_sets()
+        if not res:
+            return float("nan")
+        return sum(res.values()) / len(res)
 
     def balance_update(self, loads: list[torch.Tensor]) -> None:
         if self.step % self.mc.balance_update_interval == 0:
@@ -746,9 +760,14 @@ class Trainer:
                         f"{cl['clipped_norm']:.2f}  {top}",
                         flush=True,
                     )
-            if self.eval_ds is not None and self.step % tc.eval_interval == 0:
-                ev = self.evaluate()
-                print(f"  eval loss {ev:.4f}", flush=True)
+            if self.eval_sets and self.step % tc.eval_interval == 0:
+                evs = self.evaluate_sets()
+                ev = sum(evs.values()) / len(evs)
+                if list(evs) == ["eval"]:
+                    print(f"  eval loss {ev:.4f}", flush=True)
+                else:
+                    per = " ".join(f"{k} {v:.4f}" for k, v in evs.items())
+                    print(f"  eval loss {ev:.4f}  [{per}]", flush=True)
                 if self.device.type == "cuda":
                     print(
                         f"  mem@eval {torch.cuda.memory_allocated() / 2**30:.2f}/"
@@ -772,8 +791,9 @@ class Trainer:
             self._ple_prefetcher.close()
             self._ple_prefetcher = None
         del self.train_ds
-        if self.eval_ds:
-            del self.eval_ds
+        if self.eval_sets:
+            self.eval_sets.clear()
+        self.eval_ds = None
 
 
 class _DropMaxAutotuneWarning(logging.Filter):

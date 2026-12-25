@@ -107,6 +107,117 @@ rm runs/papai03-moe-2b/STOP      # обязательно убрать пере�
 ~85 ГБ; следите за свободным местом на диске (новый чекпоинт пишется до
 удаления старых).
 
+## Кодовый корпус, plain BPE и multi-corpus eval
+
+Расширение корпуса: к русской смеси (~11B токенов) добавлены код (~5B) и
+английская Wikipedia (~1B) — итого ~17B токенов. Источники:
+
+* `ruediste/codeparrot-github-code-10G` — Python, TypeScript, JavaScript, Go,
+  Rust, Java, C++, C#, SQL, Shell, C (конфиг на язык, поле `code`);
+* `hasankursun/github-code-2025-language-split` — Kotlin (поле `content`);
+* `wikimedia/wikipedia` `20231101.en` — en-wiki.
+
+Доли языков кода из ТЗ (Python 10, TypeScript 10, JavaScript 5, Go 10,
+Rust 10, Java 10, C++ 10, C# 6, Kotlin 4, SQL 3, Shell 2, C 2; сумма 82)
+нормируются до 100% в `tools/code_corpus.py`. Для каждого языка последние
+скачанные шарды зарезервированы под held-out (train- и eval-шарды не
+пересекаются); для en-wiki train — шарды 0–6, eval — 7–8.
+
+```bash
+# 0. скачать выбранные шарды (идемпотентно; последние шарды = eval)
+.venv/bin/python -u tools/download_code_data.py --workers 6
+
+# 1. переобучить code-aware токенизатор: обычный BPE, MorphBPE выключен
+#    (смесь 500M токенов в долях RU 11/17, code 5/17, enwiki 1/17)
+.venv/bin/python -u tools/build_tokenizer_code.py \
+    --tokens 500000000 --out data/ru/bpe-64k-code.json
+#    старый MorphBPE-вариант для воспроизводимости: добавить --morph
+
+# 2. собрать code + enwiki и склеить новый корпус (~17B токенов)
+#    RU-шарды собираются build_mix.py в mix-code/ru с новым токенизатором.
+#    Быстрый параллельный вариант — источник частями (--part-index/--part-count),
+#    например fw2 на 10 частей, librusec на 7 (--part-full: файлы целиком),
+#    taiga_books/wiki на 2, taiga_news/habr на 1; все процессы на CPU 0-13:
+# .venv/bin/python -u tools/build_mix.py --tokenizer data/ru/bpe-64k-code.json \
+#     --out-dir data/corpus/mix-code/ru --no-final --no-meta \
+#     --only fw2 --part-index 0 --part-count 10   # для индексов 0..9
+# .venv/bin/python -u tools/build_mix.py --tokenizer data/ru/bpe-64k-code.json \
+#     --out-dir data/corpus/mix-code/ru --no-final --no-meta \
+#     --only fw2 --part-count 10 --merge-parts    # склейка частей и обрезка по EOS
+#    (так же для остальных источников; последовательный запуск без --part-* тоже работает)
+.venv/bin/python -u tools/build_code_dataset.py \
+    --tokenizer data/ru/bpe-64k-code.json --only python --no-combine
+.venv/bin/python -u tools/build_code_dataset.py --only enwiki --no-combine
+.venv/bin/python -u tools/build_code_dataset.py \
+    --tokenizer data/ru/bpe-64k-code.json --combine-only
+.venv/bin/python -u tools/add_math_source.py \
+    --tokenizer data/ru/bpe-64k-code.json \
+    --out-dir data/corpus/mix-code \
+    --final data/corpus/trainmix-code.bin
+
+# 3. held-out eval по всем корпусам (RU — те же 25 файлов FineWeb2 после
+#    отсечки train, code — eval-шарды языков, enwiki — eval-шарды 7–8)
+.venv/bin/python -u tools/build_eval_splits.py \
+    --tokenizer data/ru/bpe-64k-code.json --tokens-ru 50000000 \
+    --tokens-code 20000000 --tokens-enwiki 20000000
+
+# 4. обучение/оценка с per-corpus CE (через запятую name=path)
+.venv/bin/python -u train.py --train-manifest \
+    data/corpus/trainmix-code.bin \
+    --eval-manifests ru=data/ru/heldout_fw2-code.bin,code=data/ru/heldout_code-code.bin,enwiki=data/ru/heldout_enwiki-code.bin \
+    --output-dir runs/papai04-moe-2b-code --engram
+.venv/bin/python tools/eval_compare.py runs/papai04-moe-2b-code/step-1000 \
+    --eval-manifests ru=data/ru/heldout_fw2-code.bin,code=data/ru/heldout_code-code.bin,enwiki=data/ru/heldout_enwiki-code.bin
+```
+
+Особенности реализации:
+
+* `load_corpus_tokenizer()` в `moe_llm/data.py` при сборке корпусов убирает
+  `special=True`-записи из `added_tokens` (оставляя id `<unk>/<s>/</s>/<pad>`
+  в vocab). Иначе буквальные строки `<s>`, `</s>`, `<pad>`, `<unk>` в коде
+  матчились как спецтокены даже при `add_special_tokens=False`, теряли байты
+  и могли вставлять лишний EOS. Декодер и обычные added-токены (операторы,
+  ключевые слова, отступы) сохраняются; EOS дописывается явно. Проверка
+  round-trip — `tests/test_corpus_tokenizer.py`.
+* Код не проходит `normalize()`/Cyrillic-фильтр: отступы, табы и переводы
+  строк сохраняются; длинные файлы режутся по строкам без потерь
+  (`chunk_code`). Поля языков: `code` у ruediste, `content` у Kotlin.
+* Plain BPE по умолчанию (`--morph` опционален); добавленные токены
+  сохранены: math-символы, операторы/ключевые слова кода, греческий алфавит
+  и токены отступов.
+* В `TrainConfig` добавлено поле `eval_manifests` (dict name→path) и
+  `--eval-manifests` в `train.py`; при одном старом `eval_manifest` вывод
+  `eval loss` прежний, при нескольких печатается среднее и per-corpus CE.
+* Первая версия смеси токенизатора считала бюджет в символах по грубым
+  оценкам 4.0/2.0/3.0 симв./токен; фактически получилось ~69/25/6% токенов
+  вместо 65/29/6%. Оценки заменены на замеренные 4.23/2.73/3.28, после чего
+  доли выборки совпали с целевыми. Это не влияет на токенизатор старого
+  math-прогона (`data/ru/bpe-64k-math.json` не менялся).
+* Сборка RU одним процессом упиралась в ~0.21M ток./с на fw2 (только fw2 —
+  ~6.6 ч) при 14 доступных ядрах. `tools/build_mix.py` получил
+  `--part-index/--part-count/--part-full/--merge-parts`: части обрабатывают
+  свои доли перемешанного списка файлов теми же токенизатором/чанкованием,
+  затем склеиваются по порядку индексов и обрезаются по границе EOS до цели
+  источника. Токенизация и формат потока эквивалентны обычному прогону;
+  единственное отличие — для Librusec при разбиении по файлам `seen_hash`
+  дедуплицирует в пределах своей части, а не глобально (дубликаты книг между
+  архивными шардами крайне редки). Все процессы запускались через
+  `taskset -c 0-13 nice -n 10`, суммарно не более 14 ядер.
+* Фактический итог сборки (`data/corpus/trainmix-code.bin`,
+  симлинк `data/ru/trainmix-code.bin`): **17,043,878,090 токенов**
+  (~34.09 ГБ, uint16). Группы: RU 11,040,133,289 (fw2 5.000B, librusec
+  2.500B, taiga_books 1.370B, taiga_news 0.380B, wiki 1.300B, habr 0.490B),
+  code 5,001,828,784, enwiki 1,000,017,940, math_synth 1,898,077 (3,049 док.,
+  0.011%). По коду Java недобрала 0.06% цели (609.36M из-за объёма 5 train-
+  шардов) — это меньше 0.013 п.п. от нормированной доли; суммарный code
+  даже немного выше 5B. Остальные языки в пределах +0.01 п.п.
+* Held-out eval: RU 49.90M ток. (25 файлов FineWeb2 после отсечки train,
+  пересечение с train = 0), code 19.87M (eval-шарды всех 12 языков),
+  enwiki 20.00M (шарды 7–8); max id 65440, последний токен EOS=2.
+* Активное обучение на старом math-токенизаторе не останавливалось: новые
+  id токенов несовместимы со старым чекпоинтом, новый корпус и eval лежат в
+  отдельных путях (`trainmix-code.bin`, `mix-code/`, `heldout_*-code.bin`).
+
 ## Тесты
 
 ```bash
@@ -117,7 +228,9 @@ rm runs/papai03-moe-2b/STOP      # обязательно убрать пере�
 .venv/bin/python tests/test_model_forward.py  # fwd/bwd, сходимость int8 vs fp32
 .venv/bin/python tests/test_inference.py      # логиты, причинность, генерация, EMA
 .venv/bin/python tests/test_checkpoints.py   # атомарное сохранение, ротация, resume
-.venv/bin/python tests/test_resume_e2e.py    # STOP + --resume + eval на крошечной модели
+.venv/bin/python tests/test_resume_e2e.py    # STOP + --resume + multi-eval (ru+code) на крошечной модели
+.venv/bin/python tests/test_morphbpe.py      # MorphBPE + plain-BPE по умолчанию для code-токенизатора
+.venv/bin/python tests/test_corpus_tokenizer.py  # буквальные спецтокены и отступы в коде
 ```
 
 ## Проверка инференса
@@ -168,9 +281,11 @@ moe_llm/
   inference.py — загрузка чекпоинта, сэмплирование, генерация, perplexity
   chat.py      — чат-сессия: история реплик, обрезка окна, стриминг
 tools/         — count_params.py (поиск конфигураций), build_tokenizer_math,
-                 build_tokenizer_code (планируемый MorphBPE для кода),
-                 morphbpe.py, build_mix/build_corpus, smoke, generate, chat,
-                 perplexity, infer_check
+                 build_tokenizer_code (code-aware plain BPE, --morph опционален),
+                 morphbpe.py, code_corpus.py, download_code_data.py,
+                 build_mix/build_code_dataset/build_eval_splits,
+                 eval_tokenizer_corpora.py, eval_compare.py, build_corpus,
+                 smoke, generate, chat, perplexity, infer_check
 train.py       — точка входа
 ARCHITECTURE.md — схема текущей архитектуры модели (Mermaid)
 ```

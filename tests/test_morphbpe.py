@@ -20,7 +20,10 @@ from tokenizers import (  # noqa: E402
     trainers,
 )
 
-from build_tokenizer_code import check_token_lists  # noqa: E402
+from build_tokenizer_code import (  # noqa: E402
+    build_code_tokenizer,
+    check_token_lists,
+)
 from morphbpe import (  # noqa: E402
     MORPH_BOUNDARY,
     MorphBPE,
@@ -132,11 +135,36 @@ def test_no_cross_morpheme_merge():
     print("OK: MorphBPE не склеивает морфемы, JSON совместим с BPE")
 
 
+def test_default_plain_code_tokenizer():
+    """По умолчанию build_code_tokenizer — обычный BPE без MorphBPE."""
+    corpus = [
+        "def foo(x):\n    return x + 1\n" * 40,
+        "абв абв абв 0123 αβγ ∫∑\n" * 40,
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "plain-code.json"
+        tok = build_code_tokenizer(
+            iter(corpus), vocab_size=1024, out_path=str(path),
+            progress=False, use_morph=False)
+        ids = tok.encode("абв", add_special_tokens=False).ids
+        assert len(ids) == 1, ids  # обычный BPE склеивает морфемы
+        assert tok.decode(ids) == "абв"
+        for s in ["    ", "\n    ", "struct", "α", "∫"]:
+            got = tok.encode(s, add_special_tokens=False).ids
+            assert len(got) == 1 and tok.decode(got) == s, (s, got)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        types = [p["type"] for p in data["pre_tokenizer"]["pretokenizers"]]
+        assert types == ["Digits", "ByteLevel"], types
+        assert MORPH_BOUNDARY not in path.read_text(encoding="utf-8")
+    print("OK: code tokenizer по умолчанию — plain BPE (без MorphBPE)")
+
+
 def main():
     check_token_lists()
     test_segmenter()
     test_lexicon_projection()
     test_no_cross_morpheme_merge()
+    test_default_plain_code_tokenizer()
     print("ALL OK: MorphBPE")
 
 

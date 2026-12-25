@@ -12,6 +12,11 @@
 Модель строится по config.json самого чекпоинта (поэтому можно сравнивать
 8k-модель с MTP и 16k-модель без него), max_position_embeddings при
 необходимости растягивается через RoPE auto-extend.
+
+Для оценки сразу по нескольким held-out корпусам (RU + code + enwiki):
+
+    .venv/bin/python tools/eval_compare.py runs/.../step-76000 \
+        --eval-manifests ru=data/ru/heldout_fw2-code.bin,code=data/ru/heldout_code-code.bin,enwiki=data/ru/heldout_enwiki-code.bin
 """
 
 from __future__ import annotations
@@ -96,6 +101,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpts", nargs="+", help="каталоги step-* или пути к model.pt")
     ap.add_argument("--eval-bin", default="data/ru/heldout_fw2-math.bin")
+    ap.add_argument("--eval-manifests", default=None,
+                    help="несколько held-out корпусов: name=path,name=path")
     ap.add_argument("--seq-lens", default="4096")
     ap.add_argument("--tokens", type=int, default=410_000,
                     help="сколько токенов на каждую длину (окна кратные seq_len)")
@@ -106,10 +113,20 @@ def main() -> None:
     seq_lens = [int(s) for s in args.seq_lens.split(",") if s]
     dtype = DTYPES[args.dtype]
     dev = torch.device(args.device)
-    print(f"eval {args.eval_bin}, {args.tokens} токенов на длину, "
-          f"{args.device}/{args.dtype}", flush=True)
+    eval_map: dict[str, str] = {}
+    if args.eval_manifests:
+        for item in args.eval_manifests.split(","):
+            if "=" not in item:
+                raise SystemExit("--eval-manifests: ожидается name=path,...")
+            name, path = item.split("=", 1)
+            eval_map[name.strip()] = path.strip()
+    else:
+        eval_map["eval"] = args.eval_bin
+    print(f"eval {', '.join(f'{k}={v}' for k, v in eval_map.items())}, "
+          f"{args.tokens} токенов на длину, {args.device}/{args.dtype}",
+          flush=True)
 
-    results: list[tuple[str, int, float, int]] = []
+    results: list[tuple[str, int, str, float, int]] = []
     for ck in args.ckpts:
         model_pt = resolve(ck)
         model, cfg = build(model_pt, max(seq_lens))
@@ -119,23 +136,32 @@ def main() -> None:
         print(f"\n{ck}: {n_par/1e9:.3f}B, mtp={cfg.num_mtp_layers}, "
               f"max_pos={cfg.max_position_embeddings}", flush=True)
         for seq in seq_lens:
-            ds = MmapDataset(args.eval_bin, seq)
-            ce, ntok = evaluate(model, cfg, ds, seq, args.tokens, str(dev), dtype)
-            results.append((str(ck), seq, ce, ntok))
-            print(f"  seq {seq:>6}: ce {ce:.4f}  ppl {math.exp(ce):8.2f}  "
-                  f"bits/token {ce/math.log(2):.4f}  токенов {ntok}", flush=True)
-            del ds
-            if dev.type == "cuda":
-                torch.cuda.empty_cache()
+            for name, path in eval_map.items():
+                ds = MmapDataset(path, seq)
+                ce, ntok = evaluate(model, cfg, ds, seq, args.tokens,
+                                    str(dev), dtype)
+                results.append((str(ck), seq, name, ce, ntok))
+                print(f"  {name:>10} seq {seq:>6}: ce {ce:.4f}  "
+                      f"ppl {math.exp(ce):8.2f}  "
+                      f"bits/token {ce/math.log(2):.4f}  токенов {ntok}",
+                      flush=True)
+                del ds
+                if dev.type == "cuda":
+                    torch.cuda.empty_cache()
+            if len(eval_map) > 1:
+                avg = sum(r[3] for r in results
+                          if r[0] == str(ck) and r[1] == seq) / len(eval_map)
+                print(f"  {'mean':>10} seq {seq:>6}: ce {avg:.4f}  "
+                      f"ppl {math.exp(avg):8.2f}", flush=True)
         del model
         if dev.type == "cuda":
             torch.cuda.empty_cache()
         print(flush=True)
 
     print("итог:")
-    for ck, seq, ce, _ in results:
-        print(f"  {Path(ck).parent.name:>22}  seq {seq:>6}  ce {ce:.4f}  "
-              f"ppl {math.exp(ce):8.2f}")
+    for ck, seq, name, ce, _ in results:
+        print(f"  {Path(ck).parent.name:>22}  {name:>10}  seq {seq:>6}  "
+              f"ce {ce:.4f}  ppl {math.exp(ce):8.2f}")
 
 
 if __name__ == "__main__":
