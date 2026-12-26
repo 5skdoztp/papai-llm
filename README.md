@@ -164,10 +164,10 @@ Rust 10, Java 10, C++ 10, C# 6, Kotlin 4, SQL 3, Shell 2, C 2; сумма 82)
 # 4. обучение/оценка с per-corpus CE (через запятую name=path)
 .venv/bin/python -u train.py --train-manifest \
     data/corpus/trainmix-code.bin \
-    --eval-manifests ru=data/ru/heldout_fw2-code.bin,code=data/ru/heldout_code-code.bin,enwiki=data/ru/heldout_enwiki-code.bin \
+    --eval-manifests ru=data/ru/heldout_ru-code.bin,code=data/ru/heldout_code-code.bin,enwiki=data/ru/heldout_enwiki-code.bin \
     --output-dir runs/papai04-moe-2b-code --engram
 .venv/bin/python tools/eval_compare.py runs/papai04-moe-2b-code/step-1000 \
-    --eval-manifests ru=data/ru/heldout_fw2-code.bin,code=data/ru/heldout_code-code.bin,enwiki=data/ru/heldout_enwiki-code.bin
+    --eval-manifests ru=data/ru/heldout_ru-code.bin,code=data/ru/heldout_code-code.bin,enwiki=data/ru/heldout_enwiki-code.bin
 ```
 
 Особенности реализации:
@@ -218,6 +218,88 @@ Rust 10, Java 10, C++ 10, C# 6, Kotlin 4, SQL 3, Shell 2, C 2; сумма 82)
   id токенов несовместимы со старым чекпоинтом, новый корпус и eval лежат в
   отдельных путях (`trainmix-code.bin`, `mix-code/`, `heldout_*-code.bin`).
 
+## Минимальный набор бенчмарков рассуждений
+
+Самодостаточный harness на `moe_llm.inference` + HF `datasets` (без установки
+`lm_eval`/`evalplus`): `moe_llm/benchmark.py` (скоринг, генерация, грейдеры,
+запуск кода в подпроцессах) и CLI `tools/reasoning_bench.py` с конфигом
+`configs/reasoning_bench_min.json`. Обёртка `tools/run_reasoning_bench.sh`
+дополнительно считает held-out CE и **не стартует, пока жив `train.py`**
+(на 16 ГБ VRAM обучение и бенчмарк одновременно не помещаются; `--wait`
+дожидается завершения).
+
+Набор задач (27):
+
+* **RU MC** — MERA (`rummlu`, `mathlogicqa`, `simplear`, `rwsd`, `parus`,
+  `rutie`, `lcs`, `rcb`, `ruopenbookqa`, `ruworldtree`) и `mmlu_ru`
+  (`NLPCoreTeam/mmlu_ru`, 14 042 тестовых вопроса, 57 предметов).
+* **EN MC** — ARC-Challenge (test 1172), HellaSwag (validation 10 042),
+  WinoGrande (validation 1267), PIQA (validation 1000 из `gimmaru/piqa`),
+  MMLU English (test 14 042, 5-shot по dev).
+* **Математика** — GSM8K EN (test 1319) и `d0rj/gsm8k-ru` (test), 4-shot,
+  greedy, exact match после `####`/последнего числа.
+* **Код** — EvalPlus HumanEval+ (164) и MBPP+ (378), MultiPL-E
+  (`humaneval-js/go/rs/java/cpp`), CRUXEval-O и CRUXEval-I (800).
+  Greedy-генерация, официальные тесты в подпроцессах (timeout 15 с,
+  компиляция 30 с); для Java скачивается `javatuples-1.2.jar` в
+  `~/.cache/moe-llm-eval`, нужны `node`, `go`, `rustc`, `g++`, `javac/java`.
+
+Протокол и важные оговорки:
+
+* Множественный выбор — log P(вариант | промпт), greedy argmax. Для
+  однотокенных вариантов один forward с `last_logits_only=True`; для
+  длинных — батчевый скоринг с right-padding (эквивалентность поколоночному
+  forward проверяется тестом). Для EN MC считаются `acc` и `acc_norm`
+  (средний logprob на токен); основная метрика для ARC/HellaSwag/PIQA —
+  `acc_norm`, для WinoGrande/MERA/MMLU — `acc`.
+* **MERA:** в HF-репозитории `ai-forever/MERA` сплит `test` отдаёт пустые
+  `outputs`. Используются размеченные сплиты: `rummlu`/`lcs` — `public_test`,
+  `rwsd`/`parus`/`rcb` — `validation`, `mathlogicqa`/`simplear`/`rutie`/
+  `ruopenbookqa`/`ruworldtree` — `train`. Поэтому это локальный
+  воспроизводимый замер, а не официальный hidden-test.
+* **MMLU/MMLU-RU:** 5-shot на предмет из dev-сплита, ответ извлекается
+  скором буквы A/B/C/D (`mmlu_ru` — `dev_yandextranslated`/`test_yandextranslated`
+  из `data.tar.gz`).
+* **Код:** `pass@1` — один greedy-ответ на задачу; HumanEval+ обвязка
+  добавляет `check(entry_point)`, MBPP+ использует `test`/`test_imports`.
+  MultiPL-E запускает `prompt + completion + tests` в соответствующем
+  рантайме. Отсутствующий рантайм даёт `status=skipped`, а не падение.
+* **Held-out CE** считается отдельно `tools/eval_compare.py` (метрика
+  cross-entropy/бит-на-токен по корпусам). Для старого math-чекпоинта
+  совместим только `data/ru/heldout_fw2-math.bin`; для новой модели с
+  `data/ru/bpe-64k-code.json` — `heldout_ru-code.bin`, `heldout_code-code.bin`,
+  `heldout_enwiki-code.bin` (id-пространства math/code токенизаторов
+  несовместимы).
+* Зависимости: `datasets==5.2.0`, `huggingface_hub==2.5.0` (добавлены в
+  `requirements.txt`); первая загрузка датасетов идёт с HF Hub, дальше
+  работает кэш. Результаты и предсказания сохраняются в
+  `--output-dir`: `summary.json`, `summary.txt`, `task_*.json`,
+  `predictions_*.jsonl`; `--resume` пропускает успешные задачи.
+
+```bash
+# список задач/групп
+.venv/bin/python tools/reasoning_bench.py --list-tasks
+
+# дымовой прогон без GPU (крошечная модель / CPU)
+CUDA_VISIBLE_DEVICES="" .venv/bin/python tools/reasoning_bench.py \
+    --ckpt /tmp/opencode/tiny-bench-ckpt \
+    --tokenizer data/ru/bpe-64k-math.json \
+    --tasks mera_parus,gsm8k,humaneval_plus --limit 2 --max-new-tokens 16 \
+    --device cpu --output-dir /tmp/opencode/bench-smoke
+
+# полный минимальный набор после завершения обучения (обёртка сама
+# откажется стартовать, пока train.py жив; --wait дождётся и затем запустит)
+bash tools/run_reasoning_bench.sh \
+    --ckpt runs/papai03-moe-2b --tokenizer data/ru/bpe-64k-math.json \
+    --out-dir runs/reasoning-bench-papai03-moe-2b --wait
+
+# для новой code-модели: токенизатор и held-out манифесты code-корпуса
+TOKENIZER=data/ru/bpe-64k-code.json \
+CE_MANIFESTS=ru=data/ru/heldout_ru-code.bin,code=data/ru/heldout_code-code.bin,enwiki=data/ru/heldout_enwiki-code.bin \
+    bash tools/run_reasoning_bench.sh --ckpt runs/papai04-moe-2b-code \
+    --out-dir runs/reasoning-bench-code --wait
+```
+
 ## Тесты
 
 ```bash
@@ -231,6 +313,7 @@ Rust 10, Java 10, C++ 10, C# 6, Kotlin 4, SQL 3, Shell 2, C 2; сумма 82)
 .venv/bin/python tests/test_resume_e2e.py    # STOP + --resume + multi-eval (ru+code) на крошечной модели
 .venv/bin/python tests/test_morphbpe.py      # MorphBPE + plain-BPE по умолчанию для code-токенизатора
 .venv/bin/python tests/test_corpus_tokenizer.py  # буквальные спецтокены и отступы в коде
+.venv/bin/python tests/test_benchmark.py      # скоринг/генерация/грейдеры/runner-ы кода (CPU, без сети)
 ```
 
 ## Проверка инференса
@@ -279,13 +362,16 @@ moe_llm/
   data.py      —FineWeb2-HQ rus / Habr / ruWiki, интерливинг, BPE, mmap
   trainer.py   — цикл: bf16-автокаст, grad accum, cosine, балансировка MoE
   inference.py — загрузка чекпоинта, сэмплирование, генерация, perplexity
+  benchmark.py — ядро бенчмарков: скоринг, генерация, грейдеры, запуск кода
   chat.py      — чат-сессия: история реплик, обрезка окна, стриминг
 tools/         — count_params.py (поиск конфигураций), build_tokenizer_math,
                  build_tokenizer_code (code-aware plain BPE, --morph опционален),
                  morphbpe.py, code_corpus.py, download_code_data.py,
                  build_mix/build_code_dataset/build_eval_splits,
                  eval_tokenizer_corpora.py, eval_compare.py, build_corpus,
-                 smoke, generate, chat, perplexity, infer_check
+                 reasoning_bench.py + run_reasoning_bench.sh (минимальный
+                 набор бенчмарков рассуждений), smoke, generate, chat,
+                 perplexity, infer_check
 train.py       — точка входа
 ARCHITECTURE.md — схема текущей архитектуры модели (Mermaid)
 ```
