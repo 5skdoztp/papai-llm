@@ -21,6 +21,7 @@ from .data import MmapDataset
 from .engram import PLEPrefetcher
 from .model import QwenMoE, upgrade_legacy_gate_up_state_dict
 from .optimizer import BLOCK, QMAX, EMA, Int8AdamW, _quantize_absmax
+from .sft import SFTMmapDataset
 
 
 # ---------- расписание ----------
@@ -362,6 +363,50 @@ def load_ckpt(path: str, model: QwenMoE, opt: Int8AdamW | None, ema: EMA | None,
     return step
 
 
+def load_pretrained_weights(path: str, model: QwenMoE, *,
+                            reset_engram_step: bool = True) -> None:
+    """Загрузить только веса базового чекпоинта для fine-tuning.
+
+    В отличие от ``load_ckpt`` не восстанавливает шаг, RNG, состояния
+    оптимизатора и EMA — fine-tuning стартует с чистыми состояниями, но с
+    весами (и PLE-таблицей) базовой модели. ``model.pt`` читается через mmap,
+    чтобы не поднимать в RAM чужие optimizer/EMA-тензоры.
+    """
+    try:
+        state = torch.load(path, map_location="cpu", weights_only=False,
+                           mmap=True)
+    except (RuntimeError, TypeError):
+        state = torch.load(path, map_location="cpu", weights_only=False)
+    model_state, _legacy = upgrade_legacy_gate_up_state_dict(state["model"])
+    res = model.load_state_dict(model_state, strict=False)
+    del state
+    model.router_bias_fp32()
+    missing = [k for k in res.missing_keys
+               if not k.endswith("router_bias") and not _is_engram_key(k)]
+    unexpected = [k for k in res.unexpected_keys if not _is_engram_key(k)]
+    if missing or unexpected:
+        raise RuntimeError(
+            f"базовый чекпоинт {path} не совпадает с моделью: "
+            f"нет ключей {missing[:5]}, лишние {unexpected[:5]}"
+        )
+    if model.engram is not None:
+        ep = Path(path).parent / "engram.pt"
+        if not ep.is_file():
+            raise RuntimeError(
+                f"конфиг требует engram-таблицу, но {ep} отсутствует"
+            )
+        es = torch.load(ep, map_location="cpu", weights_only=False)
+        model.engram.load_state_dict(es["engram"], with_optim=False)
+        del es
+        if reset_engram_step:
+            # Иначе warmup PLE считается от шага предобучения и не
+            # масштабируется на новые SFT-шаги.
+            model.engram.attach_step = 0
+            model.engram.opt_steps = 0
+        print(f"engram: таблица загружена из {ep} "
+              f"({model.engram.n_params/1e9:.2f}B строк)")
+
+
 def latest_ckpt(output_dir: str) -> str | None:
     d = Path(output_dir)
     if not d.exists():
@@ -446,7 +491,31 @@ class Trainer:
             if tc.use_ema else None
         )
 
-        self.train_ds = MmapDataset(tc.train_manifest, tc.seq_len)
+        if not (0.0 <= tc.sft_replay_prob <= 1.0):
+            raise ValueError(
+                f"sft_replay_prob должен быть в [0, 1], "
+                f"получено {tc.sft_replay_prob}"
+            )
+        self.replay_ds = None
+        if tc.sft_tokens_manifest or tc.sft_mask_manifest:
+            if not (tc.sft_tokens_manifest and tc.sft_mask_manifest):
+                raise ValueError(
+                    "для SFT нужны оба поля: sft_tokens_manifest и "
+                    "sft_mask_manifest"
+                )
+            self.train_ds = SFTMmapDataset(
+                tc.sft_tokens_manifest, tc.sft_mask_manifest, tc.seq_len
+            )
+            if tc.sft_replay_prob > 0:
+                if not tc.sft_replay_manifest:
+                    raise ValueError(
+                        "sft_replay_prob > 0, но sft_replay_manifest не задан"
+                    )
+                self.replay_ds = MmapDataset(
+                    tc.sft_replay_manifest, tc.seq_len
+                )
+        else:
+            self.train_ds = MmapDataset(tc.train_manifest, tc.seq_len)
         self.rng = random.Random(tc.seed)
         self.eval_sets: dict[str, MmapDataset] = {}
         if tc.eval_manifests:
@@ -508,8 +577,13 @@ class Trainer:
         """micro_batch_seqs окон в одном батче на CPU (ещё до H2D)."""
         mb = max(1, self.tc.micro_batch_seqs)
         xs, ys = [], []
+        replay = self.replay_ds
+        replay_prob = self.tc.sft_replay_prob if replay is not None else 0.0
         for _ in range(mb):
-            x, y = self.train_ds.random_block(self.rng)
+            if replay is not None and self.rng.random() < replay_prob:
+                x, y = replay.random_block(self.rng)
+            else:
+                x, y = self.train_ds.random_block(self.rng)
             xs.append(torch.from_numpy(x))
             ys.append(torch.from_numpy(y))
         return torch.stack(xs), torch.stack(ys)
@@ -791,6 +865,7 @@ class Trainer:
             self._ple_prefetcher.close()
             self._ple_prefetcher = None
         del self.train_ds
+        self.replay_ds = None
         if self.eval_sets:
             self.eval_sets.clear()
         self.eval_ds = None

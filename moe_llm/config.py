@@ -239,6 +239,16 @@ class TrainConfig:
     # используется одиночный eval_manifest (обратная совместимость).
     eval_manifests: dict[str, str] = field(default_factory=dict)
 
+    # SFT (опционально): упакованный поток *.tokens.bin + *.mask.bin из
+    # tools/build_sft_data.py. Если заданы, Trainer обучается на нём с
+    # маскированием prompt-токенов (labels=-100), а train_manifest не
+    # используется как основной поток. Для борьбы с забыванием можно
+    # подмешивать сырой LM-корпус: sft_replay_manifest + sft_replay_prob.
+    sft_tokens_manifest: str = ""
+    sft_mask_manifest: str = ""
+    sft_replay_manifest: str = ""
+    sft_replay_prob: float = 0.0
+
     # размеры батча (в токенах): seq_len * accum = токенов на шаг оптимизатора
     # 131072 токена/шаг: seq 8192 x accum 16 (эффективный батч сохранён;
     # ранее seq 16384 x accum 8). Короче seq — меньше пик активаций на 16 ГиБ,

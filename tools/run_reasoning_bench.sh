@@ -47,18 +47,19 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Не запускаемся, пока живёт любой train.py: на 16 ГиБ VRAM бенчмарк и
-# обучение одновременно не поместятся.
-if pgrep -f '[t]rain.py' >/dev/null 2>&1; then
+# Не запускаемся, пока живёт train.py или tools/finetune.py: на 16 ГиБ VRAM
+# бенчмарк и обучение одновременно не поместятся.
+TRAIN_RE='[t]rain.py|[f]inetune.py'
+if pgrep -f "$TRAIN_RE" >/dev/null 2>&1; then
   if [[ "$WAIT" -eq 1 ]]; then
-    echo "[bench] идёт train.py — ждём завершения (--wait)..." >&2
-    while pgrep -f '[t]rain.py' >/dev/null 2>&1; do
+    echo "[bench] идёт обучение — ждём завершения (--wait)..." >&2
+    while pgrep -f "$TRAIN_RE" >/dev/null 2>&1; do
       sleep 30
     done
-    echo "[bench] train.py завершён, стартуем" >&2
+    echo "[bench] обучение завершено, стартуем" >&2
   else
-    echo "[bench] идёт train.py; дождитесь завершения или передайте --wait" >&2
-    pgrep -af '[t]rain.py' >&2 || true
+    echo "[bench] идёт обучение; дождитесь завершения или передайте --wait" >&2
+    pgrep -af "$TRAIN_RE" >&2 || true
     exit 1
   fi
 fi

@@ -300,6 +300,84 @@ CE_MANIFESTS=ru=data/ru/heldout_ru-code.bin,code=data/ru/heldout_code-code.bin,e
     --out-dir runs/reasoning-bench-code --wait
 ```
 
+## Fine-tuning (SFT) старого math-чекпоинта
+
+Пайплайн SFT для `runs/papai03-moe-2b/step-76000` (только math-токенизатор
+`data/ru/bpe-64k-math.json`; code-токенизатор с ним несовместим):
+
+* `tools/build_sft_data.py` собирает prompt/response-примеры в упакованный
+  поток `*.tokens.bin` (uint16), `*.mask.bin` (uint8: 1 = response + EOS,
+  0 = prompt), `*.meta.json` и аудит `*.examples.jsonl`. Форматы промптов и
+  continuation совпадают с `tools/reasoning_bench.py` (включая ведущий пробел
+  в ответах MC/MMLU/MERA и его отсутствие в WinoGrande), поэтому токенизация и
+  маскирование на границе prompt/response совпадают с бенчмарком. Prompt-токены
+  не участвуют в loss (`labels=-100`), loss считается на response и
+  закрывающем `</s>`.
+* `SFTMmapDataset` (`moe_llm/sft.py`) отдаёт случайные окна `seq_len+1` с
+  маскированными метками; `Trainer` при заданных `sft_tokens_manifest` /
+  `sft_mask_manifest` обучается на них и может подмешивать сырой LM-корпус
+  (`sft_replay_manifest`, доля блоков `sft_replay_prob`).
+* `tools/finetune.py` загружает **только веса и PLE-таблицу** базового
+  чекпоинта (без optimizer/EMA/шага), сбрасывает шаг PLE/EMA, проверяет
+  sha256 токенизатора и vocab/EOS, пишет чекпоинты в отдельный `output_dir`
+  (базовый `runs/papai03-moe-2b` не изменяется). Сохранённые шаги совместимы с
+  `load_model`, `eval_compare.py` и `reasoning_bench.py`.
+
+Источники SFT (`--only` позволяет собрать подмножество, `--limit` — smoke):
+
+* MERA train-сплиты только `rwsd` (606), `parus` (400), `rcb` (438);
+* MMLU EN `auxiliary_train` + `validation` (27 591 после фильтра пересечений
+  с test и `--mmlu-max-chars 1200`) и MMLU-RU `val_yandextranslated` (1 493);
+* ARC-Challenge train (1 113, без 6 пересечений с test), HellaSwag train
+  (39 880, без 23 пересечений с validation), WinoGrande train (40 398);
+* GSM8K EN/RU train (по 7 473, test не используется), локальный
+  `math_synth` (3 049 документов как raw-LM), MBPP train/validation без
+  task_id из MBPP+ test (317);
+* CodeAlpaca-20k (20 015) и Magicoder-OSS-Instruct-75K (75 195, из markdown
+  извлекается первый блок кода), с фильтром точных совпадений кода/условий с
+  HumanEval+ и MBPP+.
+
+Итог полной сборки (`data/corpus/sft-math`, токенизатор math):
+**225 441 пример, 74.54M токенов, 31.80M supervised (42.7%)**; основной объём
+supervised — Magicoder (74.8%), HellaSwag/CodeAlpaca/math_synth/GSM8K (~3–6%
+каждый). Eval-сплиты бенчмарка (MERA test-задачи, MMLU test/dev, ARC test,
+HellaSwag validation, WinoGrande validation, GSM8K test, HumanEval+/MBPP+ test,
+CRUXEval test) в SFT не входят; CRUXEval имеет только test-сплит, поэтому
+кодовые задачи закрываются общей Python/code-SFT, а не обучением на test.
+
+```bash
+# 1. собрать SFT-корпус под math-токенизатор (идемпотентно, ~1–2 мин; HF-кэш)
+nice -n 10 .venv/bin/python -u tools/build_sft_data.py
+
+# 2. короткий смоук на CPU (крошечная модель) и GPU-проверка 5 шагов
+CUDA_VISIBLE_DEVICES="" .venv/bin/python tests/test_sft.py
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python -u tools/finetune.py \
+    --config configs/sft_papai03.json --steps 5 --log-interval 1 \
+    --save-interval 1000 --output-dir /tmp/opencode/sft-gpu-smoke
+
+# 3. полный fine-tune: seq 4096 x accum 8 = 32768 токенов/шаг, 1200 шагов,
+#    lr 2e-4 -> 2e-5 (warmup 100), engram_lr 1e-4, replay trainmix-math p=0.15,
+#    eval на data/ru/heldout_fw2-math.bin каждые 100 шагов
+.venv/bin/python -u tools/finetune.py --config configs/sft_papai03.json \
+    2>&1 | tee runs/papai03-moe-2b-sft/train.log
+
+# продолжить после обрыва/STOP (новые шаги с последнего чекпоинта output_dir)
+rm -f runs/papai03-moe-2b-sft/STOP
+.venv/bin/python -u tools/finetune.py --config configs/sft_papai03.json --resume
+
+# мягкая остановка: сохранит текущий шаг и выйдет
+touch runs/papai03-moe-2b-sft/STOP
+
+# 4. оценка результата на том же протоколе, что и базовая модель
+bash tools/run_reasoning_bench.sh \
+    --ckpt runs/papai03-moe-2b-sft/step-1200 \
+    --out-dir runs/reasoning-bench-papai03-moe-2b-sft
+```
+
+GPU-смоук 5 шагов: ~12.5k ток/с, пик `mem 7.0/12.9G` (seq 4096 × accum 8,
+`max_steps=1200` ≈ 39.3M токенов, ~50–60 мин). Для длинных прогонов
+`save_interval=200`, `keep_last=2` — ~42 ГБ на диске (чекпоинт ~21 ГБ).
+
 ## Тесты
 
 ```bash
@@ -314,6 +392,7 @@ CE_MANIFESTS=ru=data/ru/heldout_ru-code.bin,code=data/ru/heldout_code-code.bin,e
 .venv/bin/python tests/test_morphbpe.py      # MorphBPE + plain-BPE по умолчанию для code-токенизатора
 .venv/bin/python tests/test_corpus_tokenizer.py  # буквальные спецтокены и отступы в коде
 .venv/bin/python tests/test_benchmark.py      # скоринг/генерация/грейдеры/runner-ы кода (CPU, без сети)
+.venv/bin/python tests/test_sft.py            # маскирование prompt, упаковка SFT, finetune resume/STOP (CPU)
 ```
 
 ## Проверка инференса
@@ -360,6 +439,7 @@ moe_llm/
   optimizer.py — Int8AdamW (m absmax, v в log-шкале), EMA на CPU
   engram.py    — PLE-таблица n-грамм в RAM и её разреженный Adam
   data.py      —FineWeb2-HQ rus / Habr / ruWiki, интерливинг, BPE, mmap
+  sft.py       — SFT: prompt-маскирование, упаковка tokens/mask, mmap-датасет
   trainer.py   — цикл: bf16-автокаст, grad accum, cosine, балансировка MoE
   inference.py — загрузка чекпоинта, сэмплирование, генерация, perplexity
   benchmark.py — ядро бенчмарков: скоринг, генерация, грейдеры, запуск кода
@@ -369,10 +449,12 @@ tools/         — count_params.py (поиск конфигураций), build_
                  morphbpe.py, code_corpus.py, download_code_data.py,
                  build_mix/build_code_dataset/build_eval_splits,
                  eval_tokenizer_corpora.py, eval_compare.py, build_corpus,
+                 build_sft_data.py, finetune.py,
                  reasoning_bench.py + run_reasoning_bench.sh (минимальный
                  набор бенчмарков рассуждений), smoke, generate, chat,
                  perplexity, infer_check
 train.py       — точка входа
+configs/sft_papai03.json — конфиг SFT старого math-чекпоинта
 ARCHITECTURE.md — схема текущей архитектуры модели (Mermaid)
 ```
 
