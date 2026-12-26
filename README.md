@@ -218,6 +218,41 @@ Rust 10, Java 10, C++ 10, C# 6, Kotlin 4, SQL 3, Shell 2, C 2; сумма 82)
   id токенов несовместимы со старым чекпоинтом, новый корпус и eval лежат в
   отдельных путях (`trainmix-code.bin`, `mix-code/`, `heldout_*-code.bin`).
 
+### Аудит качества `trainmix-code.bin`
+
+`tools/eval_document_quality.py` сканирует EOS-границы всех шардов
+(подтверждено: 17 043 878 090 токенов, 10 898 709 документов), считает
+эвристики на выборке 200 `uniform` + 100 `token-weighted` документов на
+источник и просит llama.cpp (`/v1/chat/completions`, `temperature=0`,
+`enable_thinking=false`, Qwen4-35B-A3B Q8_0) оценить 20+20 документов на
+источник по шкале 1–5. `uniform` — средний документ, `token` — средний
+токен обучения (длинные документы весят больше).
+
+Итог (`runs/quality-trainmix-code/summary_v2.txt`, `report.md`):
+token-weighted оценка корпуса **3.53/5**, bad (1–2) **15.8%**,
+good (4–5) **60.8%**; для равновероятного документа — около **3.07/5**
+(27.9% bad). Сильные источники: librusec 4.30, taiga_news 4.10,
+enwiki 4.10, cpp 3.85, wiki 3.75, go 3.70, python 3.65. Главные
+проблемы: **sql** (1.55; 85% bad — дампы `INSERT`/schema), **typescript**
+(2.80; 50% bad — generated XML/barrel, 63% подозрительных, 53% токенов в
+документах >32k), **javascript** (2.95; минифицированные бандлы/JSONP),
+**fw2** (3.15; 30% bad, 5 млрд токенов = 29% корпуса — короткие стабы,
+форумный шум, машинный перевод) и **taiga_books** (3.25; 15% bad).
+Приоритет очистки: sql → typescript/javascript → fw2 → taiga_books →
+shell/generated-хвосты в C#/C/Go/Rust/Java/Python. Длинные документы
+librusec/wiki/fw2, наоборот, в среднем качественнее коротких — грубые
+фильтры по длине для RU не нужны.
+
+```bash
+# аудит корпуса (новый код-токенизатор; судья опционален — --judge-docs 0)
+nice -n 10 .venv/bin/python -u tools/eval_document_quality.py \
+    --bin data/ru/trainmix-code.bin \
+    --tokenizer data/ru/bpe-64k-code.json \
+    --out-dir runs/quality-trainmix-code \
+    --judge-docs 20 --uniform-heuristic-docs 200 \
+    --token-heuristic-docs 100 --judge-workers 3
+```
+
 ## Минимальный набор бенчмарков рассуждений
 
 Самодостаточный harness на `moe_llm.inference` + HF `datasets` (без установки
@@ -467,6 +502,7 @@ tools/         — count_params.py (поиск конфигураций), build_
                  morphbpe.py, code_corpus.py, download_code_data.py,
                  build_mix/build_code_dataset/build_eval_splits,
                  eval_tokenizer_corpora.py, eval_compare.py, build_corpus,
+                 eval_document_quality.py (аудит документов корпуса),
                  build_sft_data.py, finetune.py,
                  reasoning_bench.py + run_reasoning_bench.sh (минимальный
                  набор бенчмарков рассуждений), smoke, generate, chat,
