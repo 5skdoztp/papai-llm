@@ -253,6 +253,74 @@ nice -n 10 .venv/bin/python -u tools/eval_document_quality.py \
     --token-heuristic-docs 100 --judge-workers 3
 ```
 
+### Новый 80B-корпус `trainmix-80b.bin`
+
+`tools/build_80b.py` собирает исправленную смесь (~80B токенов, RU-dominant)
+под тот же code-токенизатор `data/ru/bpe-64k-code.json`. Итог:
+**`data/corpus/trainmix-80b.bin`** (uint16 LE, EOS=2),
+**79 999 985 697 токенов** (~160.0 ГБ, 39 473 607 документов, EOS совпадает
+с числом документов; недобор 14 303 токена — 0.000018% — из-за остановки
+источников по границе документа). Метаданные: `trainmix-80b.bin.meta.json`,
+состояние сборки — `/home/mirwide/moe-raw-v2/state_80b`.
+
+Группы: **RU 46.035B (57.54%)**, **EN 30.700B (38.38%)**,
+**code 3.265B (4.08%)**. `fw2` снижен с 29.3% до 26.9% старого корпуса;
+`sql` (85% bad в аудите) исключён; у code-языков и `fw2`/`taiga_books`
+добавлены фильтры от generated/hex/дублей/меню/бойлерплейта/URL-спама,
+у `fw2` — порог `quality_score >= 0.15` и уникальность лексики, у
+FinePDFs/HPLT — языковые/качественные метафильтры. Длинные качественные
+RU-документы (`librusec`, `taiga_proza`, `wiki`, `finepdfs_ru`) не режутся
+грубыми фильтрами длины; большие тексты делятся на чанки по абзацам.
+
+| Источник | Токенов | Доля | Док. |
+|---|---:|---:|---:|
+| fw2 | 21.500B | 26.88% | 15 637 471 |
+| taiga_proza | 3.500B | 4.37% | 992 008 |
+| librusec | 2.988B | 3.74% | 261 146 |
+| taiga_news | 0.360B | 0.45% | 492 492 |
+| wiki | 1.200B | 1.50% | 1 400 858 |
+| habr | 0.450B | 0.56% | 243 058 |
+| ru_news | 1.200B | 1.50% | 3 151 776 |
+| wikisource | 0.650B | 0.81% | 222 592 |
+| edutexts | 0.135B | 0.17% | 62 249 |
+| finepdfs_ru | 8.612B | 10.77% | 1 119 914 |
+| hplt_ru | 5.440B | 6.80% | 4 715 999 |
+| finepdfs_en | 25.800B | 32.25% | 4 539 351 |
+| wiki_en (train-шарды, без held-out 7–8) | 4.900B | 6.13% | 5 216 483 |
+| code (11 языков) | 3.265B | 4.08% | 1 418 210 |
+
+Особенности сборки:
+
+* Квоты заданы в `TARGETS`/`PARTS`; каждый source/part пишет в свой
+  непересекающийся диапазон сразу в итоговом файле (sparse preallocation),
+  затем `finalize_corpus` in-place сдвигает части влево, убирая зазоры
+  от остановки на границе EOS, и проверяет `EOS == docs`.
+* Удалённые файлы (FinePDFs RU/EN, HPLT) качаются в
+  `data/raw/tmp80b_fetch` с ограничением слотов и свободного
+  места; задачи с удалёнными файлами запускаются первыми, временные
+  parquet удаляются после обработки.
+* Первичная сборка дала 79.187B: `librusec` физически выдал 2.988B вместо
+  целевых 3.8B. Недобор 812.5M добран `tools/topup_80b.py` из четырёх
+  неиспользованных файлов FinePDFs RU (`000_00022/23/24/27.parquet`) с
+  атомарным дописыванием в конец и обновлением meta/групп. В `TARGETS`
+  исправленная рецептура (librusec 2.97B, finepdfs_ru 8.63B) уже суммирует
+  ровно 80B.
+* Старые `trainmix-code.bin`, `trainmix-math.bin`, оба токенизатора и
+  чекпоинты не изменялись; id-пространство нового корпуса соответствует
+  `data/ru/bpe-64k-code.json` (vocab 65 441, sha256 `9e45b706…cad966`).
+
+```bash
+# полная сборка (CPU 0-13, nice 10; state/meta в отдельных путях)
+taskset -c 0-13 nice -n 10 .venv/bin/python tools/build_80b.py
+
+# прогресс / финализация только из готовых частей
+.venv/bin/python tools/build_80b.py --progress
+.venv/bin/python tools/build_80b.py --finalize-only
+
+# добор недобора первичной сборки (если librusec не дотянул до квоты)
+taskset -c 0-3 nice -n 10 .venv/bin/python tools/topup_80b.py
+```
+
 ## Минимальный набор бенчмарков рассуждений
 
 Самодостаточный harness на `moe_llm.inference` + HF `datasets` (без установки
@@ -503,6 +571,8 @@ tools/         — count_params.py (поиск конфигураций), build_
                  build_mix/build_code_dataset/build_eval_splits,
                  eval_tokenizer_corpora.py, eval_compare.py, build_corpus,
                  eval_document_quality.py (аудит документов корпуса),
+                 build_80b.py + topup_80b.py (сборка trainmix-80b),
+                 download_80b_sources.py + fetch_fast.py (докачка источников),
                  build_sft_data.py, finetune.py,
                  reasoning_bench.py + run_reasoning_bench.sh (минимальный
                  набор бенчмарков рассуждений), smoke, generate, chat,
