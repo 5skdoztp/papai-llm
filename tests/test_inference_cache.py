@@ -29,7 +29,7 @@ def tiny_config(**kw) -> ModelConfig:
         head_dim=32,
         num_linear_value_heads=2,
         linear_value_head_dim=32,
-        linear_layers_ratio=2,   # слои 0,2 — GQA; 1,3 — DeltaNet
+        linear_layers_ratio=2,   # full_attention_last=True: слои 1,3 — GQA; 0,2 — DeltaNet
         num_experts=4,
         num_experts_per_tok=2,
         router_top_k=2,

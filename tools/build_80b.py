@@ -53,7 +53,7 @@ from code_corpus import (  # noqa: E402
 )
 
 RAW = Path("data/raw")
-RAW2 = Path("/home/mirwide/moe-raw-v2")
+RAW2 = Path("data/raw-v2")
 FINAL_DEFAULT = Path("data/corpus/trainmix-80b.bin")
 STATE_DEFAULT = RAW2 / "state_80b"
 TOKENIZER_DEFAULT = "data/ru/bpe-64k-code.json"

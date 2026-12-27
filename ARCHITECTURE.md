@@ -1,20 +1,21 @@
 # Архитектура модели (Mermaid)
 
-Текущая конфигурация прогона `runs/papai03-moe-2b` (из `config.json` чекпоинта):
+Новая конфигурация по умолчанию (для нового прогона; старые чекпоинты
+`runs/papai03-moe-2b` сохраняют прежний порядок слоёв `0,4,8` и 112 экспертов):
 `QwenMoE`, 12 слоёв, `hidden_size=1536`, `vocab_size=65536`, связанные
 эмбеддинги (`tie_word_embeddings=true`), `max_position_embeddings=16384`,
 `mask_documents=true` (граница документа — `</s>`, EOS=2).
 
 | Блок | Параметры |
 |---|---|
-| Полные параметры | **1.852B** (`1,851,515,076`) |
-| Активные параметры на токен | **0.379B** (`379,314,372`) |
-| Sparse ratio | 4.88× |
+| Полные параметры | **2.078B** (`2,078,302,404`) |
+| Активные параметры на токен | **0.380B** (`379,609,284`) |
+| Sparse ratio | 5.47× |
 | Эмбеддинги (tied) | 100.7M |
-| Роутируемые + общий эксперты | 1.614B |
+| Роутируемые + общий эксперты | 1.840B |
 | PLE-таблица (вне `total/active`, CPU RAM) | 1.611B (16.78M строк × 96) |
-| Полное внимание (GQA) | 3 слоя: `0, 4, 8` |
-| Линейное внимание (Gated DeltaNet) | 9 слоёв: `1, 2, 3, 5, 6, 7, 9, 10, 11` |
+| Полное внимание (GQA) | 3 слоя: `3, 7, 11` (последний слой полный) |
+| Линейное внимание (Gated DeltaNet) | 9 слоёв: `0, 1, 2, 4, 5, 6, 8, 9, 10` |
 | PLE | входит в слой `1` (0-based), перед его блоком |
 | MTP | в коде есть, в текущем прогоне выключен (`num_mtp_layers=0`) |
 
@@ -29,27 +30,31 @@ flowchart TD
 
     subgraph STACK["12 × DecoderLayer"]
         direction TB
-        L0["Layer 0: GatedAttention (GQA)<br/>+ MoE"]
+        L0["Layer 0: GatedDeltaNet<br/>+ MoE"]
         L1["Layer 1: PLE-инъекция<br/>+ GatedDeltaNet + MoE"]
-        L23["Layers 2–3: GatedDeltaNet<br/>+ MoE"]
-        L4["Layer 4: GatedAttention (GQA)<br/>+ MoE"]
-        L57["Layers 5–7: GatedDeltaNet<br/>+ MoE"]
-        L8["Layer 8: GatedAttention (GQA)<br/>+ MoE"]
-        L911["Layers 9–11: GatedDeltaNet<br/>+ MoE"]
-        L0 --> L1 --> L23 --> L4 --> L57 --> L8 --> L911
+        L2["Layer 2: GatedDeltaNet<br/>+ MoE"]
+        L3["Layer 3: GatedAttention (GQA)<br/>+ MoE"]
+        L46["Layers 4–6: GatedDeltaNet<br/>+ MoE"]
+        L7["Layer 7: GatedAttention (GQA)<br/>+ MoE"]
+        L810["Layers 8–10: GatedDeltaNet<br/>+ MoE"]
+        L11["Layer 11: GatedAttention (GQA)<br/>+ MoE"]
+        L0 --> L1 --> L2 --> L3 --> L46 --> L7 --> L810 --> L11
     end
 
     EMB --> XIN["x: B × T × 1536"]
     DOC -->|"doc_ctx во все слои"| XIN
     PLEEMB --> L1
     XIN --> L0
-    L911 --> NORM["Final RMSNorm"]
+    L11 --> NORM["Final RMSNorm"]
     NORM --> HEAD["LM head = token embeddingᵀ<br/>logits: B × T × 65536<br/>(CE считается чанками, fused на CUDA)"]
 ```
 
-Правило выбора блока: `is_linear_layer(i) = (i % linear_layers_ratio != 0)`,
-где `linear_layers_ratio = 4`. Поэтому полное внимание стоит на слоях,
-кратных 4 (`0, 4, 8`), остальные слои — Gated DeltaNet.
+Правило выбора блока при `full_attention_last=true`:
+`is_linear_layer(i) = ((i + 1) % linear_layers_ratio != 0)`, где
+`linear_layers_ratio = 4`. Поэтому полное внимание стоит в конце каждого
+блока на слоях `3, 7, 11` (последний слой — полный, как в Qwen4), остальные
+слои — Gated DeltaNet. При `full_attention_last=false` (старые чекпоинты)
+полное внимание на `0, 4, 8`.
 
 ## Структура DecoderLayer
 
@@ -61,13 +66,13 @@ flowchart LR
     PLEADD --> N1
 
     N1 --> KIND{"is_linear_layer?"}
-    KIND -->|"i = 0, 4, 8"| ATTN["GatedAttention<br/>GQA + QK-norm + RoPE + output gate"]
-    KIND -->|"i = 1,2,3,5,6,7,9,10,11"| DELTA["GatedDeltaNet<br/>delta-rule + decay"]
+    KIND -->|"i = 3, 7, 11"| ATTN["GatedAttention<br/>GQA + QK-norm + RoPE + output gate"]
+    KIND -->|"i = 0,1,2,4,5,6,8,9,10"| DELTA["GatedDeltaNet<br/>delta-rule + decay"]
 
     ATTN --> R1["x = x + attn_out"]
     DELTA --> R1
     R1 --> N2["RMSNorm (post_attn_norm)"]
-    N2 --> MOE["MoEBlock<br/>112 роутируемых, top-8<br/>+ 1 общий эксперт"]
+    N2 --> MOE["MoEBlock<br/>128 роутируемых, top-8<br/>+ 1 общий эксперт"]
     MOE --> R2["x = x + moe_out"]
     R2 --> OUT["выход слоя"]
 ```
@@ -75,7 +80,7 @@ flowchart LR
 `PLELayer` не является отдельным слоем стека: его выход добавляется к
 residual-потоку перед `input_norm` слоя 1 (0-based индексация).
 
-## GatedAttention (слои 0, 4, 8)
+## GatedAttention (слои 3, 7, 11)
 
 ```mermaid
 flowchart TD
@@ -148,22 +153,22 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    X["x: B × T × 1536"] --> ROUTER["router: Linear 1536 → 112<br/>logits в fp32"]
+    X["x: B × T × 1536"] --> ROUTER["router: Linear 1536 → 128<br/>logits в fp32"]
     ROUTER --> SCORES["scores = logits + router_bias<br/>(bias в fp32, центрирован)"]
-    SCORES --> TOPK["top-8 из 112 экспертов"]
+    SCORES --> TOPK["top-8 из 128 экспертов"]
     ROUTER --> WEIGHTS["w = softmax(logits выбранных)<br/>нормировка суммы w = 1"]
 
     TOPK --> CAP{"training и<br/>moe_capacity_factor=2.0?"}
-    CAP -->|"да"| DROP["cap = 2 · N · 8 / 112<br/>лишние слоты дропаются"]
+    CAP -->|"да"| DROP["cap = 2 · N · 8 / 128<br/>лишние слоты дропаются"]
     CAP -->|"нет (eval/инференс)"| NODROP["dropless-путь<br/>(только защитный лимит памяти)"]
 
     DROP --> SORT["Сортировка по expert_id<br/>сгруппированные токены"]
     NODROP --> SORT
     WEIGHTS --> SORT
 
-    SORT --> GU["grouped_mm: experts.gate_up<br/>112 × 512 × 1536<br/>(gate и up одним матмулом)"]
+    SORT --> GU["grouped_mm: experts.gate_up<br/>128 × 512 × 1536<br/>(gate и up одним матмулом)"]
     GU --> SILU["split → SiLU(gate) · up"]
-    SILU --> DOWN["grouped_mm: experts.down<br/>112 × 1536 × 256"]
+    SILU --> DOWN["grouped_mm: experts.down<br/>128 × 1536 × 256"]
     DOWN --> SCALE["× w, scatter_add по токенам"]
 
     X --> SHARED["Общий эксперт: 1 × FFN 1536 → 512 → 1536<br/>(всегда активен)"]
@@ -176,12 +181,12 @@ flowchart TD
     BIAS -.-> SCORES
 ```
 
-- `num_experts=112`, `num_experts_per_tok=8`, `num_shared_experts=1`,
+- `num_experts=128`, `num_experts_per_tok=8`, `num_shared_experts=1`,
   `moe_intermediate_size=256`, `shared_intermediate_size=512`.
 - Роутинг: top-k по `logits + router_bias` (в пространстве логитов), веса —
   softmax по исходным логитам выбранных экспертов.
 - Балансировка: loss-free bias-контроллер DeepSeek-V3 (`balance_update_rate=0.05`,
-  интервал 1 шаг) плюс Switch-style aux-loss с коэффициентом 0.01.
+  интервал 1 шаг); Switch-style aux-loss по умолчанию отключён (`router_aux_loss_coef=0.0`).
 - `gate_up` хранится одним параметром `(E, 2·ffn, H)`; на GPU считаются
   через `torch._grouped_mm` без padded-буферов, на CPU — fallback по экспертам.
 - В `model.train()` действует capacity drop; в `eval()`/инференсе дропа нет,

@@ -54,7 +54,7 @@ def resolve(p: str) -> Path:
 def build(model_pt: Path, max_pos: int) -> tuple[QwenMoE, ModelConfig]:
     raw = json.loads((model_pt.parent / "config.json").read_text(encoding="utf-8"))
     known = {f.name for f in fields(ModelConfig)}
-    cfg = ModelConfig(**{k: v for k, v in raw.get("model", {}).items() if k in known})
+    cfg = ModelConfig.from_dict(raw.get("model", {}))
     cfg.max_position_embeddings = max(cfg.max_position_embeddings, max_pos)
     model = QwenMoE(cfg)
     state = torch.load(model_pt, map_location="cpu", weights_only=False)

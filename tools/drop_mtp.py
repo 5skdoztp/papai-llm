@@ -59,7 +59,7 @@ def main() -> None:
     src: Path = args.src
     dst = args.dst or src.with_name(src.name + "-nomtp")
     cfg_raw = json.loads((src / "config.json").read_text())
-    old_cfg = ModelConfig(**cfg_raw["model"])
+    old_cfg = ModelConfig.from_dict(cfg_raw["model"])
     if old_cfg.num_mtp_layers == 0:
         print("в чекпоинте уже нет MTP — миграция не нужна")
         return
@@ -68,7 +68,7 @@ def main() -> None:
     new_model_raw["num_mtp_layers"] = 0
     if args.max_pos:
         new_model_raw["max_position_embeddings"] = args.max_pos
-    new_cfg = ModelConfig(**new_model_raw)
+    new_cfg = ModelConfig.from_dict(new_model_raw)
 
     with torch.device("meta"):
         m_old = QwenMoE(old_cfg)

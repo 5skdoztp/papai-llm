@@ -2,7 +2,7 @@
 """Скачать дополнительные источники для нового 80B-корпуса.
 
 Все файлы складываются в отдельный каталог (`--out-dir`, по умолчанию
-`/home/mirwide/moe-raw-v2`), существующие raw-данные и старые корпуса не
+`data/raw-v2`), существующие raw-данные и старые корпуса не
 изменяются. Скрипт идемпотентный: уже скачанные файлы пропускаются.
 
 Источники:
@@ -24,7 +24,7 @@ from pathlib import Path
 
 from huggingface_hub import hf_hub_download
 
-DEFAULT_OUT = Path("/home/mirwide/moe-raw-v2")
+DEFAULT_OUT = Path("data/raw-v2")
 FWP = "HuggingFaceFW/finepdfs-edu"
 WIKI_EN = "wikimedia/wikipedia"
 WIKISOURCE = "wikimedia/wikisource"

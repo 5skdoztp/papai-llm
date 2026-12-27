@@ -45,14 +45,18 @@ class ModelConfig:
     # 256 вместо 64: в 4 раза меньше последовательных итераций Python-цикла —
     # на GPU это последовательная цепочка запусков, она и была узким горлышком
     linear_chunk_size: int = 256
-    # 1 слой полноценного внимания на каждые `linear_layers_ratio` трансформер-слоёв
+    # 1 слой полноценного внимания на каждые `linear_layers_ratio` трансформер-слоёв.
+    # full_attention_last=True: полные слои идут в конце каждого блока
+    # (для 12 слоёв и ratio=4 — 3,7,11; последний слой полный, как в Qwen4).
+    # False — старый порядок (0,4,8,...) для совместимости старых чекпоинтов.
     linear_layers_ratio: int = 4
+    full_attention_last: bool = True
 
     # -------- MoE --------
-    # При use_engram=True: 1.852B полных / 0.379B активных (sparse ratio ~4.9x);
-    # без PLE-проекций — 1.847B / 0.375B. PLE-таблица (~1.61B) в RAM в total/active
+    # При use_engram=True: 2.078B полных / 0.380B активных (sparse ratio ~5.5x);
+    # без PLE-проекций — 2.074B / 0.375B. PLE-таблица (~1.61B) в RAM в total/active
     # не входит.
-    num_experts: int = 112
+    num_experts: int = 128
     num_experts_per_tok: int = 8  # активных маршрутизируемых эксперта
     num_shared_experts: int = 1
     moe_intermediate_size: int = 256
@@ -151,7 +155,9 @@ class ModelConfig:
         return self.hidden_size // self.engram_ngram_heads
 
     def is_linear_layer(self, i: int) -> bool:
-        """Слой i — линейное внимание (кроме нулевого, как в Qwen3-Next)."""
+        """Слой i — линейное внимание (Gated DeltaNet), иначе полное GQA."""
+        if self.full_attention_last:
+            return (i + 1) % self.linear_layers_ratio != 0
         return i % self.linear_layers_ratio != 0
 
     def to_dict(self) -> dict:
@@ -162,11 +168,24 @@ class ModelConfig:
             json.dump(self.to_dict(), f, ensure_ascii=False, indent=2)
 
     @classmethod
+    def from_dict(cls, raw: dict) -> "ModelConfig":
+        """Собрать конфиг из словаря с совместимостью старых чекпоинтов.
+
+        В старых config.json нет поля full_attention_last: там полное
+        внимание стояло на слоях 0,4,8,..., поэтому для них сохраняем
+        старый порядок (False). Новые конфиги всегда сохраняют поле явно.
+        """
+        raw = dict(raw)
+        if "full_attention_last" not in raw:
+            raw["full_attention_last"] = False
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in raw.items() if k in known})
+
+    @classmethod
     def from_json(cls, path: str) -> "ModelConfig":
         with open(path, encoding="utf-8") as f:
             raw = json.load(f)
-        known = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in raw.items() if k in known})
+        return cls.from_dict(raw)
 
     def __post_init__(self) -> None:
         # из config.json кортеж приходит списком
@@ -343,7 +362,7 @@ class TrainConfig:
 def load_config(path: str) -> tuple[ModelConfig, TrainConfig]:
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)
-    mc = ModelConfig(**raw.get("model", {}))
+    mc = ModelConfig.from_dict(raw.get("model", {}))
     tc = TrainConfig(**raw.get("train", {}))
     mc.validate()
     return mc, tc

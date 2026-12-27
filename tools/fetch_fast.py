@@ -23,7 +23,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-RAW = Path("/home/mirwide/moe-raw-v2")
+RAW = Path("data/raw-v2")
 
 
 def finepdf_url(lang: str, idx: int) -> str:

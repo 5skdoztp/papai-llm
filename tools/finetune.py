@@ -107,7 +107,7 @@ def main(argv=None) -> int:
         raise SystemExit(f"нет {ckpt_cfg_path}")
     ckpt_raw = json.loads(ckpt_cfg_path.read_text(encoding="utf-8"))
     known = {f.name for f in fields(ModelConfig)}
-    base_mc = ModelConfig(**{
+    base_mc = ModelConfig.from_dict({
         k: v for k, v in ckpt_raw.get("model", {}).items() if k in known
     })
     overrides = {k: v for k, v in raw.get("model", {}).items() if k in known}

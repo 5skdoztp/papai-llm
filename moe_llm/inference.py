@@ -112,9 +112,7 @@ def load_model(ckpt: str | Path | None = None, device: str = "cuda",
     cfg_path = path.parent / "config.json"
     if cfg_path.is_file():
         raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-        known = {f.name for f in fields(ModelConfig)}
-        cfg = ModelConfig(**{k: v for k, v in raw.get("model", {}).items()
-                             if k in known})
+        cfg = ModelConfig.from_dict(raw.get("model", {}))
     else:
         cfg = ModelConfig()
 

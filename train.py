@@ -66,11 +66,17 @@ def main():
         from dataclasses import fields
 
         raw = json.loads(Path(args.config).read_text())
-        known = {f.name for f in fields(ModelConfig)}
-        mc = ModelConfig(**{
-            **mc.to_dict(),
-            **{k: v for k, v in raw.get("model", {}).items() if k in known},
-        })
+        model_raw = raw.get("model", {})
+        if model_raw:
+            known = {f.name for f in fields(ModelConfig)}
+            model_raw = {k: v for k, v in model_raw.items() if k in known}
+            # Старые config.json (в них не было full_attention_last и был
+            # 112-экспертный MoE) сохраняют старый порядок слоёв. Для новых
+            # конфигов без поля действует умолчание ModelConfig() — True.
+            if ("full_attention_last" not in model_raw
+                    and model_raw.get("num_experts") == 112):
+                model_raw["full_attention_last"] = False
+            mc = ModelConfig.from_dict({**mc.to_dict(), **model_raw})
         tc = TrainConfig(**{**tc.to_dict(), **raw.get("train", {})})
     if args.steps:
         tc.max_steps = args.steps
@@ -128,6 +134,9 @@ def main():
                 for k in engram_fields:
                     if k in saved:
                         setattr(mc, k, saved[k])
+                # У старых чекпоинтов поля full_attention_last нет — там
+                # полное внимание было на 0,4,8, а не на 3,7,11.
+                mc.full_attention_last = saved.get("full_attention_last", False)
     if args.engram:
         mc.use_engram = True
     mc.validate()

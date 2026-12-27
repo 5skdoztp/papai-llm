@@ -109,7 +109,7 @@ def average_engram(dirs: list[Path]) -> dict:
 def load_cfg(ckpt_dir: Path) -> ModelConfig:
     raw = json.loads((ckpt_dir / "config.json").read_text(encoding="utf-8"))
     known = {f.name for f in fields(ModelConfig)}
-    return ModelConfig(**{k: v for k, v in raw.get("model", {}).items() if k in known})
+    return ModelConfig.from_dict(raw.get("model", {}))
 
 
 def average_states(paths: list[Path]) -> dict:
