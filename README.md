@@ -9,6 +9,42 @@ GQA, ultra-sparse MoE (128 экспертов, 8 активных + 1 общий
 ~5.5x, с PLE-проекциями) + PLE-таблица ~1.61B параметров в CPU RAM (в `total/active`
 не входит). Проверка формул против реальных весов — `tests/test_param_count.py`.
 
+## Текущий прогон: `papai04-moe-2b` (80B)
+
+Сейчас обучается новая RU-dominant модель на 80B-корпусе. Старые чекпоинты
+`runs/papai03-moe-2b` (112 экспертов, math-токенизатор) остаются совместимыми,
+но требуют своё id-пространство токенов.
+
+* Конфиг: `configs/papai04-moe-2b.json`; чекпоинты и лог —
+  `runs/papai04-moe-2b/` (`train.log`, `step-*`).
+* Корпус: `data/corpus/trainmix-80b.bin` — **79 999 985 697**
+  токенов (~80.0B, 39 473 607 документов; RU 57.54% / EN 38.38% /
+  code 4.08%).
+* Токенизатор: `data/ru/bpe-64k-code.json`. Он **несовместим** с
+  `data/ru/bpe-64k-math.json`, поэтому `papai04` грузится только с code-токенизатором,
+  а `papai03` — только с math-токенизатором.
+* Батч и гиперпараметры: `seq_len=8192` × `accum=16` = 131 072 ток./шаг,
+  `max_steps=610352` (ровно ~80B токенов), `lr 1.3e-3 → 1e-4`, warmup 700,
+  EMA 0.99 на CPU, `decheckpoint_tail_layers=3`, `offload_activations=false`,
+  PLE включён (`use_engram=true`), MTP выключен.
+* Eval каждые 1000 шагов на трёх held-out: `ru` (`data/ru/heldout_ru-code.bin`),
+  `code` (`data/ru/heldout_code-code.bin`), `enwiki`
+  (`data/ru/heldout_enwiki-code.bin`); в логе печатаются per-corpus CE и
+  макро-среднее по трём корпусам.
+* Замеренная скорость: **12.1–12.6k ток./с**; пик VRAM —
+  `mem@eval 7.84/15.27G max_res 15.27G` (reserved), по `nvidia-smi` ~15.8 ГиБ
+  из 16 ГиБ. Чекпоинт ~22 ГБ (`model.pt` 12G + `engram.pt` 6.3G +
+  `weights.pt` 3.9G), сохранение каждые 1000 шагов (~3 ч), `keep_last=3`
+  (~66 ГБ на диске).
+* Результаты eval: шаг 1000 — макро **3.2815** (`ru 4.3510`, `code 2.1029`,
+  `enwiki 3.3905`); шаг 2000 — **2.8852** (`ru 3.9120`, `code 1.7434`,
+  `enwiki 3.0000`); шаг 3000 — **2.7267** (`ru 3.7161`, `code 1.6185`,
+  `enwiki 2.8455`).
+* С `papai03` напрямую сравнивать нельзя: другой токенизатор, другой состав
+  eval (`heldout_fw2-math.bin` vs три корпуса с макро-усреднением) и другая
+  архитектура. По per-byte нормализации улучшение на RU есть, но остальная
+  разница — эффект гранулярности токенизатора и состава eval.
+
 ## Установка
 
 ```bash
@@ -40,8 +76,9 @@ systemctl --user stop llama-server   # или kill <pid>
 .venv/bin/python -u tools/smoke.py --seq-len 2048 --accum 8 --steps 25 --no-fla   # torch-цикл: 4.9k tok/s
 
 # 3. OOM?  уменьшить: --seq-len 1024 --accum 16  (4.9k tok/s, 11.3 GiB)
-#    У реальной 64k без PLE те же настройки давали ~5.2k tok/s и ~15.5 ГиБ;
-#    текущий PLE-прогон — ~4.4–4.5k tok/s и ~15.6 ГиБ (см. ниже).
+#    Исторический PLE-прогон 112 экспертов давал ~4.4–4.5k tok/s и ~15.6 ГиБ;
+#    текущий `papai04-moe-2b` (128 экспертов) — ~12.2–12.6k tok/s и ~15.27 ГиБ
+#    reserved (см. «Память на 16 ГБ»).
 ```
 
 **Важно про короткие прогоны.** В первых ~50–100 шагах `load_ent` падает
@@ -67,10 +104,41 @@ systemctl --user stop llama-server   # или kill <pid>
 считался вместе с aux-loss, могут отличаться на ~0.01–0.05.
 
 `train_eval.bin` старого сборщика `build_corpus.py` создаётся **после** train-части,
-поэтому до завершения сборки `eval loss` в логе не появится. Текущий eval-корпус —
-`data/ru/heldout_fw2-math.bin` (held-out FineWeb2 после отсечки train).
+поэтому до завершения сборки `eval loss` в логе не появится. Текущий eval для
+`papai04-moe-2b` — три held-out manifests (`ru`, `code`, `enwiki`, см. выше);
+исторический eval `papai03` — `data/ru/heldout_fw2-math.bin` (RU-only FineWeb2
+после отсечки train).
 
 ## Полный прогон
+
+### Текущий 80B-прогон `papai04-moe-2b`
+
+```bash
+# запуск с нуля или продолжение с последнего чекпоинта в runs/papai04-moe-2b
+# (перед --resume файл STOP должен отсутствовать)
+taskset -c 0-13 nice -n 10 .venv/bin/python -u train.py \
+    --config configs/papai04-moe-2b.json 2>&1 | tee -a runs/papai04-moe-2b/train.log
+
+# продолжить после обрыва
+rm -f runs/papai04-moe-2b/STOP
+taskset -c 0-13 nice -n 10 .venv/bin/python -u train.py \
+    --config configs/papai04-moe-2b.json --resume \
+    2>&1 | tee -a runs/papai04-moe-2b/train.log
+
+# мягкая остановка: сохраняет чекпоинт на текущем шаге и выходит
+touch runs/papai04-moe-2b/STOP
+rm runs/papai04-moe-2b/STOP      # обязательно убрать перед --resume
+```
+
+`max_steps=610352` при 131 072 ток./шаг — это ~80B токенов; при 12.3k tok/s
+полный прогон ≈ **75 суток**. Eval и чекпоинт каждые 1000 шагов (~3 ч),
+`keep_last=3`. `--engram` при resume не нужен: `use_engram=true` уже в
+конфиге.
+
+### Исторический math-прогон `papai03-moe-2b`
+
+Старые шаги для math-токенизатора (`data/ru/bpe-64k-math.json`, корпус
+`trainmix-math.bin`, 112 экспертов, 76 000 шагов ≈ 9.96B токенов):
 
 ```bash
 # 1. BPE 64k из trainmix (одиночные цифры + мат. символы)
@@ -85,33 +153,32 @@ systemctl --user stop llama-server   # или kill <pid>
 .venv/bin/python -u train.py --steps 250 --output-dir runs/test-250 \
     --engram
 
-# 4. полный прогон: seq 8192 x accum 16 = 131072 токена/шаг,
-#    76000 шагов ≈ 9.96B токенов, ~15 суток при ~7.5k tok/s.
-#    С PLE — через start_train.sh (или явно --engram).
+# 4. старый полный прогон через start_train.sh (жёстко пишет в
+#    runs/papai03-moe-2b и при resume восстанавливает PLE-геометрию)
+tools/start_train.sh
 tools/start_train.sh
 
-# продолжить после обрыва
-tools/start_train.sh
-
-# мягкая остановка: сохраняет чекпоинт на текущем шаге и выходит
+# мягкая остановка старого прогона
 touch runs/papai03-moe-2b/STOP
-rm runs/papai03-moe-2b/STOP      # обязательно убрать перед --resume
+rm runs/papai03-moe-2b/STOP
 ```
 
 Чекпоинты пишутся атомарно (`model.pt.tmp` → `os.replace`), поэтому kill
 во время сохранения не оставляет битый `model.pt`; `latest_ckpt` при этом
 берёт ближайший целый чекпоинт.
 
-Оценка времени: 10B токенов при ~4.4k tok/s — около **26 суток**; каждые
-500 шагов (~4.2 ч) сохраняется чекпоинт. Для текущей 64k-модели с PLE
-чекпоинт весит ~17 ГБ (`model.pt` + `engram.pt`), а `keep_last=5` — это
-~85 ГБ; следите за свободным местом на диске (новый чекпоинт пишется до
-удаления старых).
+Старый math-прогон: 10B токенов при ~4.4k tok/s — около **26 суток**; каждые
+500 шагов (~4.2 ч) сохранялся чекпоинт ~17 ГБ (`model.pt` + `engram.pt`),
+`keep_last=5` — ~85 ГБ. Следите за свободным местом на диске (новый чекпоинт
+пишется до удаления старых).
 
 ## Кодовый корпус, plain BPE и multi-corpus eval
 
-Расширение корпуса: к русской смеси (~11B токенов) добавлены код (~5B) и
-английская Wikipedia (~1B) — итого ~17B токенов. Источники:
+Исторический этап расширения корпуса: к русской смеси (~11B токенов)
+добавлены код (~5B) и английская Wikipedia (~1B) — итого ~17B токенов
+(`trainmix-code.bin`). Текущий рабочий корпус — 80B `trainmix-80b.bin`
+(см. выше); `bpe-64k-code.json`, held-out manifests и multi-corpus eval
+перешли из этого этапа. Источники:
 
 * `ruediste/codeparrot-github-code-10G` — Python, TypeScript, JavaScript, Go,
   Rust, Java, C++, C#, SQL, Shell, C (конфиг на язык, поле `code`);
@@ -162,12 +229,13 @@ Rust 10, Java 10, C++ 10, C# 6, Kotlin 4, SQL 3, Shell 2, C 2; сумма 82)
     --tokenizer data/ru/bpe-64k-code.json --tokens-ru 50000000 \
     --tokens-code 20000000 --tokens-enwiki 20000000
 
-# 4. обучение/оценка с per-corpus CE (через запятую name=path)
+# 4. короткий тест на 17B-корпусе с per-corpus CE (через запятую name=path)
+#    (текущий 80B-прогон запускается из configs/papai04-moe-2b.json, см. выше)
 .venv/bin/python -u train.py --train-manifest \
     data/corpus/trainmix-code.bin \
     --eval-manifests ru=data/ru/heldout_ru-code.bin,code=data/ru/heldout_code-code.bin,enwiki=data/ru/heldout_enwiki-code.bin \
-    --output-dir runs/papai04-moe-2b-code --engram
-.venv/bin/python tools/eval_compare.py runs/papai04-moe-2b-code/step-1000 \
+    --output-dir runs/papai-code17b-smoke --engram
+.venv/bin/python tools/eval_compare.py runs/papai-code17b-smoke/step-1000 \
     --eval-manifests ru=data/ru/heldout_ru-code.bin,code=data/ru/heldout_code-code.bin,enwiki=data/ru/heldout_enwiki-code.bin
 ```
 
@@ -391,23 +459,27 @@ CUDA_VISIBLE_DEVICES="" .venv/bin/python tools/reasoning_bench.py \
     --tasks mera_parus,gsm8k,humaneval_plus --limit 2 --max-new-tokens 16 \
     --device cpu --output-dir /tmp/opencode/bench-smoke
 
-# полный минимальный набор после завершения обучения (обёртка сама
-# откажется стартовать, пока train.py жив; --wait дождётся и затем запустит)
+# полный минимальный набор для текущей papai04-модели (обёртка сама
+# откажется стартовать, пока train.py жив; --wait дождётся и затем запустит).
+# Во время обучения бенчмарк одновременно не запускать: не хватит VRAM.
+TOKENIZER=data/ru/bpe-64k-code.json \
+CE_MANIFESTS=ru=data/ru/heldout_ru-code.bin,code=data/ru/heldout_code-code.bin,enwiki=data/ru/heldout_enwiki-code.bin \
+    bash tools/run_reasoning_bench.sh \
+    --ckpt runs/papai04-moe-2b/step-1000 \
+    --out-dir runs/reasoning-bench-papai04-moe-2b --wait
+
+# исторический math-чекпоинт papai03 (только math-токенизатор)
 bash tools/run_reasoning_bench.sh \
     --ckpt runs/papai03-moe-2b --tokenizer data/ru/bpe-64k-math.json \
     --out-dir runs/reasoning-bench-papai03-moe-2b --wait
-
-# для новой code-модели: токенизатор и held-out манифесты code-корпуса
-TOKENIZER=data/ru/bpe-64k-code.json \
-CE_MANIFESTS=ru=data/ru/heldout_ru-code.bin,code=data/ru/heldout_code-code.bin,enwiki=data/ru/heldout_enwiki-code.bin \
-    bash tools/run_reasoning_bench.sh --ckpt runs/papai04-moe-2b-code \
-    --out-dir runs/reasoning-bench-code --wait
 ```
 
 ## Fine-tuning (SFT) старого math-чекпоинта
 
-Пайплайн SFT для `runs/papai03-moe-2b/step-76000` (только math-токенизатор
-`data/ru/bpe-64k-math.json`; code-токенизатор с ним несовместим):
+Раздел описывает **исторический** пайплайн SFT для `runs/papai03-moe-2b/step-76000`
+(только math-токенизатор `data/ru/bpe-64k-math.json`; code-токенизатор с ним
+несовместим). Для текущей `papai04-moe-2b` понадобится отдельный SFT-корпус и
+конфиг под `data/ru/bpe-64k-code.json`.
 
 * `tools/build_sft_data.py` собирает prompt/response-примеры в упакованный
   поток `*.tokens.bin` (uint16), `*.mask.bin` (uint8: 1 = response + EOS,
@@ -522,28 +594,41 @@ GPU-смоук 5 шагов: ~12.5k ток/с, пик `mem 7.0/12.9G` (seq 4096 
 ```bash
 # быстрые автопроверки: токенизатор, конечность логитов, причинность,
 # детерминизм greedy, скорость, загрузка EMA
-.venv/bin/python tools/infer_check.py --ckpt runs/papai03-moe-2b/step-500
+.venv/bin/python tools/infer_check.py --ckpt runs/papai04-moe-2b/step-1000 \
+    --tokenizer data/ru/bpe-64k-code.json
 .venv/bin/python tools/infer_check.py --random   # без чекпоинта, крошечная модель
 
-# генерация (укажите актуальный чекпоинт; дефолт в коде — runs/papai0.2-moe-2b)
-.venv/bin/python tools/generate.py --ckpt runs/papai03-moe-2b/step-500 \
-    --prompt "Москва — столица"
-.venv/bin/python tools/generate.py --ckpt runs/papai03-moe-2b/step-500 \
+# генерация (укажите актуальный чекпоинт; для papai04 нужен code-токенизатор)
+.venv/bin/python tools/generate.py --ckpt runs/papai04-moe-2b/step-1000 \
+    --tokenizer data/ru/bpe-64k-code.json --prompt "Москва — столица"
+.venv/bin/python tools/generate.py --ckpt runs/papai04-moe-2b/step-1000 \
+    --tokenizer data/ru/bpe-64k-code.json \
     --prompt "Нейросети — это" --temperature 0 --max-new-tokens 64
 
 # интерактивный чат: история реплик, потоковый вывод, /reset, /help, /exit
-.venv/bin/python tools/chat.py --ckpt runs/papai03-moe-2b/step-21000
+.venv/bin/python tools/chat.py --ckpt runs/papai04-moe-2b/step-1000 \
+    --tokenizer data/ru/bpe-64k-code.json
 # один вопрос и выход (ответ — в stdout, статистика — в stderr)
-.venv/bin/python tools/chat.py --ckpt runs/papai03-moe-2b/step-21000 \
+.venv/bin/python tools/chat.py --ckpt runs/papai04-moe-2b/step-1000 \
+    --tokenizer data/ru/bpe-64k-code.json \
     --prompt "Москва — столица" --max-new-tokens 64 --temperature 0
 # в чате приглашение «>», ввод голубой, ответ зелёный; метки ролей в промпт
 # модели не передаются; между репликами ставится </s> (каждый ход — отдельный
 # документ); --no-turn-eos оставляет диалог одним документом; --color always/never
 
-# perplexity/loss на held-out или своём тексте
-.venv/bin/python tools/perplexity.py --eval-bin data/ru/heldout_fw2-math.bin
-.venv/bin/python tools/perplexity.py --text-file README.md --limit-tokens 200000
-.venv/bin/python tools/perplexity.py --eval-bin data/ru/heldout_fw2-math.bin --ema
+# perplexity/loss на held-out текущей code-модели или своём тексте
+.venv/bin/python tools/perplexity.py --ckpt runs/papai04-moe-2b/step-1000 \
+    --tokenizer data/ru/bpe-64k-code.json --eval-bin data/ru/heldout_ru-code.bin
+.venv/bin/python tools/perplexity.py --ckpt runs/papai04-moe-2b/step-1000 \
+    --tokenizer data/ru/bpe-64k-code.json \
+    --text-file README.md --limit-tokens 200000
+.venv/bin/python tools/perplexity.py --ckpt runs/papai04-moe-2b/step-1000 \
+    --tokenizer data/ru/bpe-64k-code.json \
+    --eval-bin data/ru/heldout_ru-code.bin --ema
+
+# исторический papai03 — только с math-токенизатором и math held-out:
+# --ckpt runs/papai03-moe-2b/step-76000 --tokenizer data/ru/bpe-64k-math.json \
+# --eval-bin data/ru/heldout_fw2-math.bin
 ```
 
 `perplexity.py` считает чистый cross-entropy (без aux/MTP-лоссов), поэтому
@@ -579,27 +664,28 @@ tools/         — count_params.py (поиск конфигураций), build_
                  набор бенчмарков рассуждений), smoke, generate, chat,
                  perplexity, infer_check
 train.py       — точка входа
+configs/papai04-moe-2b.json — текущий конфиг предобучения 80B (12L/128E, code-токенизатор)
 configs/sft_papai03.json — конфиг SFT старого math-чекпоинта
 ARCHITECTURE.md — схема текущей архитектуры модели (Mermaid)
 ```
 
 ## Память на 16 ГБ
 
-Текущая конфигурация: 12 слоёв, 128 экспертов, `seq_len=8192`, `accum=16`,
-PLE в RAM, MoE на `torch._grouped_mm` (без padded-буферов), CE-чанк 1024,
-без offload активаций. Веса bf16 + градиенты bf16 + int8-состояния Adam
-занимают ~11.61 ГиБ (у прежней 112-экспертной конфигурации было 10.35 ГиБ).
-Расчётный пик — **~14.5 ГиБ allocated / ~15.2 ГиБ reserved**: в 16 ГиБ
-влезает впритык, запас меньше, чем у старой конфигурации; после освобождения
-GPU нужно снять фактический `max_res` коротким бенчмарком. По активным
-параметрам новая конфигурация практически не отличается (+0.1%), поэтому
-скорость должна остаться близкой к прежней.
+Текущий прогон `papai04-moe-2b`: 12 слоёв, 128 экспертов, `seq_len=8192`,
+`accum=16`, PLE в RAM, MoE на `torch._grouped_mm` (без padded-буферов),
+CE-чанк 1024, `decheckpoint_tail_layers=3`, `offload_activations=false`.
+Веса bf16 + градиенты bf16 + int8-состояния Adam занимают ~11.61 ГиБ
+(у прежней 112-экспертной конфигурации было 10.35 ГиБ). Фактический пик
+замерен в живом прогоне: **`mem@eval 7.84/15.27G max_res 15.27G`** (в логе
+`mem` — allocated/reserved после шага), по `nvidia-smi` ~15.8 ГиБ из 16 ГиБ;
+запас минимальный. Хвост `decheckpoint_tail_layers=4` на 128 экспертах дал
+OOM, поэтому в текущем конфиге `tail=3`. Скорость — **12.1–12.6k ток/с**.
 
-Прежняя 112-экспертная конфигурация была замерена: по `nvidia-smi` реальный
-прогон занимал **~14 ГиБ из 16 ГиБ**; пик в бенче шага
+Для сравнения, прежняя 112-экспертная конфигурация (`papai03`, 2B math-корпус):
+по `nvidia-smi` реальный прогон занимал **~14 ГиБ из 16 ГиБ**; пик в бенче шага
 **13.2 / 13.9 ГиБ (alloc/reserved)**; скорость — **~7.4–7.6k ток/с**.
 PLE-таблица (~1.61B параметров) живёт в CPU RAM: ~19.3 ГБ вместе с состояниями
-Adam и не входит в VRAM. В логе `mem 7.0/13.7G` — это `allocated/reserved`
+Adam и не входит в VRAM. В логе `mem 7.8/15.2G` — это `allocated/reserved`
 **после шага** (веса + оптимизатор); пик приходится на forward/backward,
 ориентируйтесь на `max_res` и `nvidia-smi`.
 
@@ -617,9 +703,11 @@ Adam и не входит в VRAM. В логе `mem 7.0/13.7G` — это `alloc
 
 Замер при `seq 2048 × accum 8`, fla-ядро. Для smoke-модели был запас ~4 ГиБ
 и влезал `micro_batch_seqs=2`; у реальной 64k с PLE запаса почти нет, `mb=2` не
-влезает. EMA живёт в CPU RAM (~3.7 ГиБ). Текущий чекпоинт с PLE — **~17 ГБ**
-(веса + int8-оптимизатор + EMA в `model.pt`, таблица + её int8-состояния в
-`engram.pt`), `keep_last=5` — это ~85 ГБ на диске.
+влезает. EMA живёт в CPU RAM (~3.7 ГиБ). Текущий чекпоинт `papai04` с PLE —
+**~22 ГБ** (`model.pt` 12G + `engram.pt` 6.3G + `weights.pt` 3.9G; веса +
+int8-оптимизатор + EMA в `model.pt`, таблица + её int8-состояния в
+`engram.pt`), `keep_last=3` — это ~66 ГБ на диске. У старого `papai03` чекпоинт
+был ~17 ГБ и `keep_last=5` — ~85 ГБ.
 
 ## Замерено и оптимизировано
 
@@ -635,10 +723,11 @@ Adam и не входит в VRAM. В логе `mem 7.0/13.7G` — это `alloc
 | fla, seq 1024 × accum 16, smoke 8k | 4.8–4.9k | 11.2 / 11.3 ГиБ |
 | реальная 64k, fla, seq 2048 × accum 8 (старый конфиг) | 5.1–5.2k | ~15.5 ГиБ (nvidia-smi) |
 | реальная 64k + PLE, fla, seq 16384 × accum 8 (до grouped_mm) | 4.4–4.5k | ~15.6 ГиБ (nvidia-smi) |
-| **реальная 64k + PLE, fla, seq 8192 × accum 16, grouped_mm + CE 1024** | **7.4–7.6k** | **13.2 / 13.9 ГиБ (alloc/reserved)** |
+| реальная 64k + PLE, 112 экспертов, seq 8192 × accum 16, grouped_mm + CE 1024 | 7.4–7.6k | 13.2 / 13.9 ГиБ (alloc/reserved) |
+| **реальная 64k + PLE, 128 экспертов (`papai04`), seq 8192 × accum 16** | **12.1–12.6k** | **15.27 ГиБ reserved (`max_res`), ~15.8 ГиБ (nvidia-smi)** |
 
-При 7.5k tok/s 10B токенов ≈ **15 суток**. На текущем PLE-прогоне GPU занят
-на ~100%, так что одно ядро CPU — не узкое место. Узкое место torch-пути —
+При 12.3k tok/s 80B токенов ≈ **75 суток**, 10B — ~9.4 суток. На текущем
+PLE-прогоне GPU занят на ~100%, так что одно ядро CPU — не узкое место. Узкое место torch-пути —
 Python-цикл по чанкам в Gated DeltaNet (~3000 мелких последовательных ядер на
 фазу); Triton-ядро `fla` (`flash-linear-attention`) включается автоматически на
 CUDA, torch-путь остаётся эталоном для теста.
@@ -709,9 +798,10 @@ CUDA, torch-путь остаётся эталоном для теста.
 * **Полное или глубокое отключение activation checkpointing.** Отключение всех
   12 слоёв не влезает в 15.6 ГиБ (OOM). Хвост из 6 слоёв: `562 мс/микробатч`,
   но пик `12.88 ГиБ` (+1.66 ГиБ к полному checkpointing). Хвост из 5 слоёв:
-  `575 мс`, пик `11.99 ГиБ` (+0.77 ГиБ). Оставлен хвост из 4 слоёв:
-  `587 мс`, пик не растёт (`11.22 ГиБ` с `torch.compile`); параметр
-  `decheckpoint_tail_layers=4`.
+  `575 мс`, пик `11.99 ГиБ` (+0.77 ГиБ). На старой 112-экспертной конфигурации
+  был оставлен хвост из 4 слоёв (`587 мс`, пик `11.22 ГиБ` с `torch.compile`).
+  В текущей 128-экспертной конфигурации `tail=4` дал OOM, поэтому в
+  `configs/papai04-moe-2b.json` стоит `decheckpoint_tail_layers=3`.
 * **Границы документов (`doc_segments_from_ids`) на CPU вместо GPU.** Идея
   убрать D2H-синхронизацию `.nonzero().tolist()` из каждого микробатча: на
   CPU-копии токенов сегменты считаются за 0.03 мс. Замер на 4 микробатчах

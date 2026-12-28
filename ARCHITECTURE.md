@@ -1,10 +1,25 @@
 # Архитектура модели (Mermaid)
 
-Новая конфигурация по умолчанию (для нового прогона; старые чекпоинты
-`runs/papai03-moe-2b` сохраняют прежний порядок слоёв `0,4,8` и 112 экспертов):
+Текущий прогон — **`papai04-moe-2b`** (`configs/papai04-moe-2b.json`,
+`runs/papai04-moe-2b`, 80B-корпус `trainmix-80b.bin`, code-токенизатор
+`data/ru/bpe-64k-code.json`). Это конфигурация по умолчанию; старые чекпоинты
+`runs/papai03-moe-2b` сохраняют прежний порядок слоёв `0,4,8` и 112 экспертов.
 `QwenMoE`, 12 слоёв, `hidden_size=1536`, `vocab_size=65536`, связанные
 эмбеддинги (`tie_word_embeddings=true`), `max_position_embeddings=16384`,
 `mask_documents=true` (граница документа — `</s>`, EOS=2).
+
+## Текущий прогон `papai04-moe-2b`
+
+| Параметр | Значение |
+|---|---|
+| Корпус | `data/corpus/trainmix-80b.bin`, 79 999 985 697 токенов (~80.0B; RU 57.54% / EN 38.38% / code 4.08%) |
+| Токенизатор | `data/ru/bpe-64k-code.json` (несовместим с `bpe-64k-math.json`) |
+| Батч | `seq_len=8192` × `accum=16` = 131 072 ток./шаг |
+| Шаги | `max_steps=610352` (~80B токенов), eval и save каждые 1000 шагов, `keep_last=3` |
+| Оптимизация | Int8AdamW, `lr 1.3e-3 → 1e-4`, warmup 700, EMA 0.99 на CPU, AGC |
+| Память/скорость | `max_res 15.27G` reserved (по `nvidia-smi` ~15.8 ГиБ), 12.1–12.6k ток./с |
+| Eval | held-out `ru` / `code` / `enwiki`, макро-среднее CE: шаг 1000 — 3.2815 (`4.3510 / 2.1029 / 3.3905`), шаг 2000 — 2.8852 (`3.9120 / 1.7434 / 3.0000`), шаг 3000 — 2.7267 (`3.7161 / 1.6185 / 2.8455`) |
+| Resume/чекпоинты | `runs/papai04-moe-2b/step-*` (~22 ГБ каждый), `decheckpoint_tail_layers=3`, `offload_activations=false` |
 
 | Блок | Параметры |
 |---|---|
