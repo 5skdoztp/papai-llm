@@ -7,6 +7,13 @@ __pycache__/
 # окружение
 .venv/
 
+# внешние данные: локальные симлинки, в репозиторий не попадают
+data/corpus
+data/raw
+data/raw-v2
+data/huggingface
+data/ru/trainmix-*.bin
+
 # токенизированные корпусы (воспроизводятся tools/build_corpus.py)
 data/*.bin
 data/*.meta.json

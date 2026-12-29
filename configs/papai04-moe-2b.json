@@ -64,7 +64,7 @@
     "micro_batch_seqs": 1,
     "gradient_accumulation_steps": 16,
     "optimizer": "int8_adamw",
-    "lr": 0.0013,
+    "lr": 0.0012,
     "min_lr": 0.0001,
     "weight_decay": 0.1,
     "betas": [

@@ -117,7 +117,11 @@ torch-реализацию Gated DeltaNet.
 ## Шаг 2. Сборка корпуса данных
 
 Текущий рабочий корпус — **`data/corpus/trainmix-80b.bin`**
-(uint16 LE, EOS=2, `mask_documents=true`). Параметры итогового файла:
+(uint16 LE, EOS=2, `mask_documents=true`). Большие данные лежат вне
+репозитория и подключаются локальными симлинками `data/corpus`, `data/raw`,
+`data/raw-v2`, `data/huggingface` (в `.gitignore`); путь к корпусу в конфиге
+и командах указывается относительно корня репозитория. Параметры итогового
+файла:
 
 * **79 999 985 697 токенов** (~160.0 ГБ), 39 473 607 документов, EOS совпадает
   с числом документов;
@@ -260,6 +264,11 @@ taskset -c 0-13 nice -n 10 .venv/bin/python -u train.py \
 # мягкая остановка: сохраняет чекпоинт на текущем шаге и выходит
 touch runs/papai04-moe-2b/STOP
 rm runs/papai04-moe-2b/STOP      # обязательно убрать перед --resume
+
+# то же в фоне через скрипт (configs/papai04-moe-2b.json, runs/papai04-moe-2b)
+tools/start_train.sh
+# продолжить с явного чекпоинта
+tools/start_train.sh runs/papai04-moe-2b/step-17203/model.pt
 ```
 
 `max_steps=610352` при 131 072 ток./шаг — это ~80B токенов; при 12.3k tok/s
@@ -570,10 +579,9 @@ per-byte нормализации улучшение на RU есть, но ос
 .venv/bin/python -u train.py --steps 250 --output-dir runs/test-250 \
     --engram
 
-# старый полный прогон через start_train.sh (жёстко пишет в
-# runs/papai03-moe-2b и при resume восстанавливает PLE-геометрию)
-tools/start_train.sh
-tools/start_train.sh
+# старый прогон запускался через start_train.sh до переключения скрипта
+# на papai04; сейчас для него нужно вызывать train.py напрямую в runs/papai03-moe-2b
+# (с --resume и --engram для PLE-геометрии старого чекпоинта)
 
 # мягкая остановка старого прогона
 touch runs/papai03-moe-2b/STOP
